@@ -46,7 +46,25 @@ func (vol *Volume) OpenDirectory(fid ondisk.Fid) (*Directory, error) {
 // with every existing version of a given name appearing together under
 // it.
 func (d *Directory) List() ([]ondisk.DirEntry, error) {
+	blocks, err := d.blockEntries()
+	if err != nil {
+		return nil, err
+	}
+
 	var all []ondisk.DirEntry
+	for _, block := range blocks {
+		all = append(all, block...)
+	}
+
+	return all, nil
+}
+
+// blockEntries returns the directory's entries block by block: one slice
+// for each block in use, in order. Insert and Remove work on the one block
+// an entry belongs in, as VMS does, so they need to know where each block
+// begins and ends.
+func (d *Directory) blockEntries() ([][]ondisk.DirEntry, error) {
+	var blocks [][]ondisk.DirEntry
 
 	buf := make([]byte, ondisk.BlockSize)
 
@@ -82,10 +100,10 @@ func (d *Directory) List() ([]ondisk.DirEntry, error) {
 			return nil, fmt.Errorf("volume: decoding directory block %d: %w", vbn, err)
 		}
 
-		all = append(all, entries...)
+		blocks = append(blocks, entries)
 	}
 
-	return all, nil
+	return blocks, nil
 }
 
 // ErrNotFound is the error Lookup wraps when the directory simply has no
@@ -185,18 +203,13 @@ func (d *Directory) NextVersion(name string) (uint16, error) {
 // CreateHeader's job, on the caller's side of a full "create a file"
 // operation -- see docs/PHASE-02.md subtask 10).
 //
-// Unlike the reference implementation's insert_ent(), which splices one
-// record into an existing block in place and simply gives up
-// (`exit(0)`) if that block has no room, Insert re-reads every existing
-// entry (List) and re-lays out the directory's COMPLETE entry set --
-// existing plus the one being added -- across as many blocks as that takes
-// (packDirectoryBlocks), extending the directory first if the new layout
-// needs more blocks than it currently has. This is more I/O than a true
-// in-place splice, but it turns "the directory needs another block" from a
-// special case its own encoder would need in-place-mutation logic for (see
-// ondisk.EncodeDirectoryBlock's own doc comment on why it deliberately
-// isn't that kind of API) into the ordinary, already-tested "allocate more
-// space" path every other file uses.
+// Insert works as VMS does: the new entry goes into the one block where
+// it sorts, and only that block is written. When that block has no room,
+// it is split in two, and the blocks after it move up one; the directory
+// is moved to a larger allocation first if it has no block to spare
+// (relocate). Blocks are not kept full, so most inserts write one block
+// and nothing else: a directory of n entries is built with about n
+// writes, where repacking every entry on every insert took about n²/30.
 func (d *Directory) Insert(name string, version uint16, fid ondisk.Fid, bm *Bitmap, ib *IndexBitmap) error {
 	return d.insert(name, version, fid, d.Header.RecordAttributes.VersionLimit, bm, ib)
 }
@@ -212,59 +225,161 @@ func (d *Directory) insert(name string, version uint16, fid ondisk.Fid, newNameL
 		return fmt.Errorf("volume: inserting %s;%d: device is not open for write", name, version)
 	}
 
-	entries, err := d.List()
+	blocks, err := d.blockEntries()
 	if err != nil {
 		return fmt.Errorf("volume: inserting %s;%d: %w", name, version, err)
 	}
 
 	limit := newNameLimit
 
-	for _, e := range entries {
-		if !strings.EqualFold(e.Name, name) {
-			continue
-		}
+	for _, block := range blocks {
+		for _, e := range block {
+			if !strings.EqualFold(e.Name, name) {
+				continue
+			}
 
-		if e.Version == version {
-			return fmt.Errorf("volume: inserting %s;%d: %w", name, version, ErrExists)
-		}
+			if e.Version == version {
+				return fmt.Errorf("volume: inserting %s;%d: %w", name, version, ErrExists)
+			}
 
-		// A new version of an existing name shares that name's record, and
-		// so its version limit (see ondisk.EncodeDirectoryBlock), whatever
-		// the directory's default.
-		limit = e.VersionLimit
+			// A new version of an existing name shares that name's record, and
+			// so its version limit (see ondisk.EncodeDirectoryBlock), whatever
+			// the directory's default.
+			limit = e.VersionLimit
+		}
 	}
 
 	// A new name gets newNameLimit (Insert: the directory's own default
 	// version limit); 0 means no limit, which the encoder writes as
 	// ondisk.NoVersionLimit.
-	entries = append(entries, ondisk.DirEntry{Name: name, Version: version, Fid: fid, VersionLimit: limit})
+	entry := ondisk.DirEntry{Name: name, Version: version, Fid: fid, VersionLimit: limit}
 
-	blocks, err := packDirectoryBlocks(entries)
-	if err != nil {
-		return fmt.Errorf("volume: inserting %s;%d: %w", name, version, err)
+	// An empty directory may have no block in use yet.
+	if len(blocks) == 0 {
+		blocks = [][]ondisk.DirEntry{nil}
+	}
+
+	// The entry goes in the first block whose last entry sorts after it,
+	// or in the last block if none does.
+	k := len(blocks) - 1
+
+	for i, block := range blocks {
+		if len(block) > 0 && !directoryEntryLess(block[len(block)-1], entry) {
+			k = i
+
+			break
+		}
+	}
+
+	target := append(append([]ondisk.DirEntry{}, blocks[k]...), entry)
+	sort.SliceStable(target, func(i, j int) bool { return directoryEntryLess(target[i], target[j]) })
+
+	used := len(blocks)
+
+	if _, err := ondisk.EncodeDirectoryBlock(target); err == nil {
+		blocks[k] = target
+	} else {
+		at := sort.Search(len(target), func(i int) bool { return !directoryEntryLess(target[i], entry) })
+
+		pieces, err := splitDirectoryBlock(target, at)
+		if err != nil {
+			return fmt.Errorf("volume: inserting %s;%d: %w", name, version, err)
+		}
+
+		blocks = append(blocks[:k], append(pieces, blocks[k+1:]...)...)
+	}
+
+	// The blocks from k on are written: just block k when it had room,
+	// or k and every block after it when it split.
+	first, last := k, k
+	if len(blocks) != used {
+		last = len(blocks) - 1
 	}
 
 	if needed := uint32(len(blocks)); needed > d.Blocks() {
 		if err := d.relocate(container, bm, needed); err != nil {
 			return fmt.Errorf("volume: inserting %s;%d: extending directory: %w", name, version, err)
 		}
+
+		// The new allocation holds only zeros: every block is written.
+		first, last = 0, len(blocks)-1
 	}
 
-	for i, block := range blocks {
+	if err := d.writeBlocks(container, blocks, first, last); err != nil {
+		return fmt.Errorf("volume: inserting %s;%d: %w", name, version, err)
+	}
+
+	// The header changes only when the number of blocks in use does (and
+	// a directory that had none in use counts as such a change).
+	if len(blocks) != used || d.UsedBlocks() != uint32(used) {
+		if err := d.recordUsedBlocks(container, uint32(len(blocks))); err != nil {
+			return fmt.Errorf("volume: inserting %s;%d: %w", name, version, err)
+		}
+	}
+
+	return nil
+}
+
+// directoryEntryLess is the order of a directory's entries: by name, and a
+// name's versions highest first (ondisk.EncodeDirectoryBlock's order).
+func directoryEntryLess(a, b ondisk.DirEntry) bool {
+	if a.Name != b.Name {
+		return a.Name < b.Name
+	}
+
+	return a.Version > b.Version
+}
+
+// splitDirectoryBlock divides entries, sorted, which don't fit in one
+// block, into blocks that each do; at is where the entry just added sits.
+// An entry added at the end leaves the full block as it was and starts the
+// next, so that files made in order (as COPY and BACKUP make them) fill
+// each block; otherwise the block splits into two halves, as a full VMS
+// directory block does, so that the next inserts on either side find room.
+// When the halves don't fit, it takes as many full blocks as it needs
+// (packDirectoryEntries' rule).
+func splitDirectoryBlock(entries []ondisk.DirEntry, at int) ([][]ondisk.DirEntry, error) {
+	mid := len(entries) / 2
+	if at == len(entries)-1 {
+		mid = at
+	}
+
+	if mid > 0 {
+		_, errA := ondisk.EncodeDirectoryBlock(entries[:mid])
+		_, errB := ondisk.EncodeDirectoryBlock(entries[mid:])
+
+		if errA == nil && errB == nil {
+			return [][]ondisk.DirEntry{
+				append([]ondisk.DirEntry{}, entries[:mid]...),
+				append([]ondisk.DirEntry{}, entries[mid:]...),
+			}, nil
+		}
+	}
+
+	return packDirectoryEntries(entries)
+}
+
+// writeBlocks encodes and writes the directory's blocks first to last
+// (0-based indexes into blocks).
+func (d *Directory) writeBlocks(container diskimage.WritableContainer, blocks [][]ondisk.DirEntry, first, last int) error {
+	for i := first; i <= last; i++ {
+		block, err := ondisk.EncodeDirectoryBlock(blocks[i])
+		if err != nil {
+			// Unreachable: every block was confirmed to fit when it was
+			// laid out.
+			return fmt.Errorf("internal error: directory block %d no longer encodes: %w", i+1, err)
+		}
+
 		vbn := uint32(i + 1)
 
 		lbn, err := resolveExtentLBN(d.Extents, vbn)
 		if err != nil {
-			return fmt.Errorf("volume: inserting %s;%d: locating directory block %d: %w", name, version, vbn, err)
+			return fmt.Errorf("locating directory block %d: %w", vbn, err)
 		}
 
 		if err := container.WriteBlock(lbn, block); err != nil {
-			return fmt.Errorf("volume: inserting %s;%d: writing directory block %d: %w", name, version, vbn, err)
+			return fmt.Errorf("writing directory block %d: %w", vbn, err)
 		}
-	}
-
-	if err := d.recordUsedBlocks(container, uint32(len(blocks))); err != nil {
-		return fmt.Errorf("volume: inserting %s;%d: %w", name, version, err)
 	}
 
 	return nil
@@ -284,38 +399,34 @@ func (d *Directory) SetNameVersionLimit(name string, limit uint16) error {
 		return fmt.Errorf("volume: setting %s's version limit: device is not open for write", name)
 	}
 
-	entries, err := d.List()
+	blocks, err := d.blockEntries()
 	if err != nil {
 		return fmt.Errorf("volume: setting %s's version limit: %w", name, err)
 	}
 
 	found := false
 
-	for i := range entries {
-		if strings.EqualFold(entries[i].Name, name) {
-			entries[i].VersionLimit = limit
+	for i, block := range blocks {
+		changed := false
+
+		for j := range block {
+			if strings.EqualFold(block[j].Name, name) {
+				block[j].VersionLimit = limit
+				changed = true
+			}
+		}
+
+		if changed {
 			found = true
+
+			if err := d.writeBlocks(container, blocks, i, i); err != nil {
+				return fmt.Errorf("volume: setting %s's version limit: %w", name, err)
+			}
 		}
 	}
 
 	if !found {
 		return fmt.Errorf("volume: setting %s's version limit: %w", name, ErrNotFound)
-	}
-
-	blocks, err := packDirectoryBlocks(entries)
-	if err != nil {
-		return fmt.Errorf("volume: setting %s's version limit: %w", name, err)
-	}
-
-	for i, block := range blocks {
-		lbn, err := resolveExtentLBN(d.Extents, uint32(i+1))
-		if err != nil {
-			return fmt.Errorf("volume: setting %s's version limit: locating directory block %d: %w", name, i+1, err)
-		}
-
-		if err := container.WriteBlock(lbn, block); err != nil {
-			return fmt.Errorf("volume: setting %s's version limit: writing directory block %d: %w", name, i+1, err)
-		}
 	}
 
 	return nil
@@ -396,15 +507,11 @@ func (d *Directory) relocate(container diskimage.WritableContainer, bm *Bitmap, 
 }
 
 // Remove deletes one specific (name, version) entry from the directory --
-// the mirror image of Insert. Like Insert, it doesn't splice a single
-// record out in place; instead it re-reads the full entry set (List),
-// drops the one matching entry, and re-lays out everything that's left
-// (packDirectoryBlocks) across however many blocks that now takes --
-// generally fewer than before, since there's strictly less content to
-// pack, though never more blocks than the directory already has allocated
-// (see the file-level doc comment above, and
-// docs/PHASE-03.md's non-goals, on why this method still never calls
-// Extend: removing entries can only shrink a greedy pack, never grow it).
+// the mirror image of Insert. As VMS does, it takes the entry out of the
+// one block that holds it and writes only that block; a block left with
+// no entries is dropped, the blocks after it moving down one, and the
+// end of file moves back. Blocks are not merged, so Remove never needs
+// more space than the directory already has.
 //
 // Name matching is case-insensitive, matching every other lookup in this
 // package (List/Lookup/NextVersion). Unlike Lookup, version 0 is never
@@ -432,51 +539,54 @@ func (d *Directory) Remove(name string, version uint16, bm *Bitmap, ib *IndexBit
 		return fmt.Errorf("volume: removing %s;%d: device is not open for write", name, version)
 	}
 
-	entries, err := d.List()
+	blocks, err := d.blockEntries()
 	if err != nil {
 		return fmt.Errorf("volume: removing %s;%d: %w", name, version, err)
 	}
 
-	remaining := make([]ondisk.DirEntry, 0, len(entries))
-	found := false
+	k, at := -1, -1
 
-	for _, e := range entries {
-		if !found && strings.EqualFold(e.Name, name) && e.Version == version {
-			found = true
+	for i, block := range blocks {
+		for j, e := range block {
+			if strings.EqualFold(e.Name, name) && e.Version == version {
+				k, at = i, j
 
-			continue
+				break
+			}
 		}
 
-		remaining = append(remaining, e)
+		if k >= 0 {
+			break
+		}
 	}
 
-	if !found {
+	if k < 0 {
 		return fmt.Errorf("volume: removing %s;%d: not found", name, version)
 	}
 
-	blocks, err := packDirectoryBlocks(remaining)
-	if err != nil {
+	blocks[k] = append(blocks[k][:at:at], blocks[k][at+1:]...)
+
+	if len(blocks[k]) > 0 || len(blocks) == 1 {
+		// The block keeps its place (an empty directory keeps one empty
+		// block): only it changes.
+		if err := d.writeBlocks(container, blocks, k, k); err != nil {
+			return fmt.Errorf("volume: removing %s;%d: %w", name, version, err)
+		}
+
+		return nil
+	}
+
+	blocks = append(blocks[:k], blocks[k+1:]...)
+
+	if err := d.writeBlocks(container, blocks, k, len(blocks)-1); err != nil {
 		return fmt.Errorf("volume: removing %s;%d: %w", name, version, err)
 	}
 
-	for i, block := range blocks {
-		vbn := uint32(i + 1)
-
-		lbn, err := resolveExtentLBN(d.Extents, vbn)
-		if err != nil {
-			return fmt.Errorf("volume: removing %s;%d: locating directory block %d: %w", name, version, vbn, err)
-		}
-
-		if err := container.WriteBlock(lbn, block); err != nil {
-			return fmt.Errorf("volume: removing %s;%d: writing directory block %d: %w", name, version, vbn, err)
-		}
-	}
-
-	// Fewer blocks are used now, so the end of file moves back; the
-	// high-water mark doesn't (see recordUsedBlocks). Any now-stale bytes
-	// physically sitting in blocks beyond the new count are harmless:
-	// List's walk stops at UsedBlocks, so that leftover content is never
-	// looked at again unless a future Insert overwrites it.
+	// One block fewer is used now, so the end of file moves back; the
+	// high-water mark doesn't (see recordUsedBlocks). The stale bytes left
+	// in the block past the new end are harmless: List's walk stops at
+	// UsedBlocks, so they are never read again unless a future Insert
+	// overwrites them.
 	if err := d.recordUsedBlocks(container, uint32(len(blocks))); err != nil {
 		return fmt.Errorf("volume: removing %s;%d: %w", name, version, err)
 	}
@@ -503,7 +613,7 @@ func (d *Directory) Remove(name string, version uint16, bm *Bitmap, ib *IndexBit
 // call just wrote.
 //
 // Directory blocks are always written out at exactly ondisk.BlockSize bytes
-// (see packDirectoryBlocks/ondisk.EncodeDirectoryBlock), so the directory's
+// (see writeBlocks/ondisk.EncodeDirectoryBlock), so the directory's
 // real content always ends precisely on a block boundary -- the
 // FirstFreeByte-0, EndOfFileBlock-one-past-the-last-real-block convention
 // File.UsedBlocks' own doc comment describes.
@@ -532,8 +642,9 @@ func (d *Directory) recordUsedBlocks(container diskimage.WritableContainer, used
 	return nil
 }
 
-// packDirectoryBlocks lays entries out across as many 512-byte directory
-// blocks as needed, using ondisk.EncodeDirectoryBlock (subtask 5) as the
+// packDirectoryEntries lays entries out across as many 512-byte directory
+// blocks as needed, returning each block's entries (one empty block for no
+// entries), using ondisk.EncodeDirectoryBlock (subtask 5) as the
 // sole authority on what fits in one block -- this function's only job is
 // deciding WHICH entries go in which block, exactly the split
 // EncodeDirectoryBlock's own doc comment describes ("volume [decides] which
@@ -544,7 +655,7 @@ func (d *Directory) recordUsedBlocks(container diskimage.WritableContainer, used
 // of its own, as a VMS directory's does; DecodeDirectoryBlock and this
 // package's List read the blocks back in order, so the versions stay
 // highest first.
-func packDirectoryBlocks(entries []ondisk.DirEntry) ([][]byte, error) {
+func packDirectoryEntries(entries []ondisk.DirEntry) ([][]ondisk.DirEntry, error) {
 	byName := make(map[string][]ondisk.DirEntry, len(entries))
 	names := make([]string, 0, len(entries))
 
@@ -559,24 +670,15 @@ func packDirectoryBlocks(entries []ondisk.DirEntry) ([][]byte, error) {
 	sort.Strings(names)
 
 	var (
-		blocks  [][]byte
+		blocks  [][]ondisk.DirEntry
 		pending []ondisk.DirEntry
 	)
 
 	flush := func() error {
-		if len(pending) == 0 {
-			return nil
+		if len(pending) > 0 {
+			blocks = append(blocks, pending)
+			pending = nil
 		}
-
-		block, err := ondisk.EncodeDirectoryBlock(pending)
-		if err != nil {
-			// Unreachable: every entry set assigned to pending below was
-			// already confirmed, at the point it was assigned, to fit.
-			return fmt.Errorf("internal error: previously-fitting directory block no longer encodes: %w", err)
-		}
-
-		blocks = append(blocks, block)
-		pending = nil
 
 		return nil
 	}
@@ -607,16 +709,10 @@ func packDirectoryBlocks(entries []ondisk.DirEntry) ([][]byte, error) {
 	}
 
 	if len(blocks) == 0 {
-		// Only reachable if entries itself was empty -- Insert never calls
-		// this with an empty set (it always adds the new entry first), but
-		// an empty directory is still a well-formed one block of "no
-		// entries" rather than zero blocks.
-		block, err := ondisk.EncodeDirectoryBlock(nil)
-		if err != nil {
-			return nil, err
-		}
-
-		blocks = [][]byte{block}
+		// Only reachable if entries itself was empty: an empty directory
+		// is still a well-formed one block of "no entries" rather than
+		// zero blocks.
+		blocks = [][]ondisk.DirEntry{nil}
 	}
 
 	return blocks, nil

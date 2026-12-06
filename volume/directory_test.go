@@ -552,7 +552,7 @@ func TestDirectoryInsertKeepsBlockSentinels(t *testing.T) {
 
 // TestDirectoryRemoveOnlyEntry removes the single entry from a
 // one-block directory, confirming the result is one empty-but-valid block
-// (packDirectoryBlocks' own "empty entries still produces one block"
+// (packDirectoryEntries' own "empty entries still produces one block"
 // fallback), not zero blocks.
 func TestDirectoryRemoveOnlyEntry(t *testing.T) {
 	dev, container := newWritableHeaderTestVolume(t)
@@ -825,9 +825,9 @@ func TestDirectoryRemoveNonexistentEntryErrors(t *testing.T) {
 	}
 }
 
-// TestPackDirectoryBlocksSplitsAName: a name with more versions than a block
+// TestPackDirectoryEntriesSplitsAName: a name with more versions than a block
 // holds goes on in the next block, highest version first, and reads back whole.
-func TestPackDirectoryBlocksSplitsAName(t *testing.T) {
+func TestPackDirectoryEntriesSplitsAName(t *testing.T) {
 	var in []ondisk.DirEntry
 	for v := uint16(1); v <= 200; v++ {
 		in = append(in, ondisk.DirEntry{Name: "BIG.DAT", Version: v, Fid: ondisk.Fid{Num: 1, Seq: v}})
@@ -835,9 +835,20 @@ func TestPackDirectoryBlocksSplitsAName(t *testing.T) {
 
 	in = append(in, ondisk.DirEntry{Name: "A.DAT", Version: 1, Fid: ondisk.Fid{Num: 2, Seq: 1}})
 
-	blocks, err := packDirectoryBlocks(in)
+	groups, err := packDirectoryEntries(in)
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	var blocks [][]byte
+
+	for _, group := range groups {
+		block, err := ondisk.EncodeDirectoryBlock(group)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		blocks = append(blocks, block)
 	}
 
 	if len(blocks) < 4 {
