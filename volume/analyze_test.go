@@ -81,8 +81,9 @@ func newAnalyzeTestVolume(t *testing.T) analyzeTestVolume {
 		t.Fatalf("Close: %v", err)
 	}
 
-	// CreateFile/Extend mark bm/ib dirty in memory but don't flush them
-	// themselves (see docs/PHASE-02.md's "Caching strategy" -- that's each
+	// Most operations leave bm/ib dirty in memory for their caller to
+	// flush (CreateHeader and Extend write their own allocations at once,
+	// but a deletion's frees wait; see docs/PHASE-02.md's "Caching strategy" -- that's each
 	// CALLER's own responsibility once it's done mutating; today the only
 	// caller that actually does this is Dismount, since subtask 16's
 	// CLI-level write command is a stretch goal that hasn't shipped).

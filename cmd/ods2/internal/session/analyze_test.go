@@ -103,8 +103,9 @@ func newAnalyzeSessionFixture(t *testing.T) (s *Session, key string) {
 		t.Fatalf("Close: %v", err)
 	}
 	// See volume/analyze_test.go's own newAnalyzeTestVolume for why this
-	// explicit flush is needed: CreateFile/Extend mark the bitmap dirty
-	// but don't flush it themselves.
+	// explicit flush is kept: most operations leave the bitmaps dirty
+	// for their caller to flush (CreateHeader and Extend write their own
+	// allocations at once).
 	if err := bm.Flush(); err != nil {
 		t.Fatalf("Bitmap.Flush: %v", err)
 	}

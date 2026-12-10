@@ -72,7 +72,9 @@ type NewFileHeader struct {
 // IndexBitmap.FindFreeSlot) and writes a brand-new, empty (zero blocks
 // allocated) primary FileHeader into it, returning the resulting File --
 // Extents is empty, since nothing has been allocated to the file yet (see
-// Extend for growing it).
+// Extend for growing it). The slot's bit in ib is written to disk
+// (Flush) before the header is, so the header never lies in a slot marked
+// free there, even before the caller's own flush.
 //
 // Unless opts says otherwise (Owner, Protection, ACL), the new header's owner and
 // protection come from the volume's own home block
@@ -162,12 +164,26 @@ func CreateHeader(dev *Device, ib *IndexBitmap, opts NewFileHeader) (*File, erro
 		AclBytes: ondisk.ACLArea(opts.ACL),
 	}
 
-	decoded, err := writeHeader(dev, container, fid.Number(), h, areas)
-	if err != nil {
+	// The slot is marked in use, on disk, before the header is written
+	// into it. The file stays open for write after it is made, perhaps for
+	// a long time (a log file, a program's output); were the bit left to
+	// the caller's flush at its close, a crash meanwhile would leave a
+	// valid header in a slot marked free, to be given to the next file
+	// made. In this order a crash can only leave a slot marked in use with
+	// no valid header in it, which nothing else is given.
+	if err := ib.MarkAllocated(fileNumber); err != nil {
 		return nil, fmt.Errorf("volume: creating file header: %w", err)
 	}
 
-	if err := ib.MarkAllocated(fileNumber); err != nil {
+	if err := ib.Flush(); err != nil {
+		return nil, fmt.Errorf("volume: creating file header: %w", err)
+	}
+
+	decoded, err := writeHeader(dev, container, fid.Number(), h, areas)
+	if err != nil {
+		// The slot goes back, in memory, for the caller's flush to record.
+		_ = ib.MarkFree(fileNumber)
+
 		return nil, fmt.Errorf("volume: creating file header: %w", err)
 	}
 
@@ -301,6 +317,15 @@ func writeHeaderBytes(dev *Device, container diskimage.WritableContainer, fileNu
 // will hand out the same space while it's still marked allocated), and
 // exactly the kind of inconsistency ANALYZE/DISK (a later subtask) is
 // designed to detect and, with /REPAIR, reclaim.
+//
+// Extend writes bm's changed blocks (Flush) as soon as the new space is
+// allocated, before any header maps it, and ib's as soon as an extension
+// segment's slot is taken, before the segment is written. Unlike this
+// package's other operations, whose callers flush when the operation is
+// done, Extend runs for a file open for write each time a write passes
+// its end, perhaps many times before the file closes; leaving the bitmap
+// to the close would let a crash meanwhile leave the file's new blocks
+// marked free. Written in this order, a crash can only leak space.
 func Extend(f *File, bm *Bitmap, ib *IndexBitmap, additionalBlocks uint32) error {
 	return extend(f, bm, ib, additionalBlocks)
 }
@@ -320,6 +345,18 @@ func extend(f *File, bm *Bitmap, ib *IndexBitmap, additionalBlocks uint32) error
 
 	newExtents, err := allocateExtents(bm, additionalBlocks)
 	if err != nil {
+		return fmt.Errorf("volume: extending file %v: %w", f.Header.Fid, err)
+	}
+
+	// The new space is recorded as allocated on disk before any header
+	// maps it. A file open for write grows by Extend while it stays open,
+	// perhaps for a long time, with no other flush to come until it
+	// closes; if the bitmap waited for that, a crash meanwhile would leave
+	// blocks the file holds marked free, to be handed to another file.
+	// Written first, the worst a crash can leave is space marked in use
+	// that no header maps, a leak ANALYZE/DISK_STRUCTURE/REPAIR reclaims.
+	// Flush writes only the bitmap blocks this allocation changed.
+	if err := bm.Flush(); err != nil {
 		return fmt.Errorf("volume: extending file %v: %w", f.Header.Fid, err)
 	}
 
@@ -626,6 +663,15 @@ func linkNewExtensionSegment(dev *Device, container diskimage.WritableContainer,
 
 	if err := ib.MarkAllocated(segFileNumber); err != nil {
 		return ondisk.FileHeader{}, ondisk.FileHeader{}, fmt.Errorf("marking new extension header slot allocated: %w", err)
+	}
+
+	// The slot is recorded as in use on disk before the segment is
+	// written into it, for the reason Extend writes the storage bitmap
+	// before the header that maps new space: a crash between the two
+	// then leaves a slot marked in use with no valid header in it, which
+	// nothing else is given, never a valid header in a slot marked free.
+	if err := ib.Flush(); err != nil {
+		return ondisk.FileHeader{}, ondisk.FileHeader{}, fmt.Errorf("recording new extension header slot: %w", err)
 	}
 
 	if err := noteLastSlot(dev, container, segFileNumber); err != nil {

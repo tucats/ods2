@@ -79,10 +79,10 @@ type IndexBitmap struct {
 	// Mutated in place by MarkAllocated/MarkFree.
 	bits []byte
 
-	// dirty is set by MarkAllocated/MarkFree and cleared by Flush — same
-	// whole-bitmap dirty tracking as Bitmap, for the same reason (see its
-	// doc comment).
-	dirty bool
+	// dirty records which blocks of bits MarkAllocated/MarkFree have
+	// changed since the last Flush, which writes only those -- the same
+	// tracking as Bitmap's (see dirtyBlocks).
+	dirty dirtyBlocks
 }
 
 // OpenIndexBitmap reads dev's index-file header-slot bitmap into memory,
@@ -207,7 +207,7 @@ func (ib *IndexBitmap) MarkAllocated(fileNumber uint32) error {
 	}
 
 	ondisk.BitmapSet(ib.bits, slot) // set bit: in use -- see the type doc comment on polarity
-	ib.dirty = true
+	ib.dirty.markBits(slot, 1)
 
 	return nil
 }
@@ -221,24 +221,23 @@ func (ib *IndexBitmap) MarkFree(fileNumber uint32) error {
 	}
 
 	ondisk.BitmapClear(ib.bits, slot) // clear bit: free -- see the type doc comment on polarity
-	ib.dirty = true
+	ib.dirty.markBits(slot, 1)
 
 	return nil
 }
 
-// Flush writes every in-memory index-bitmap block back to INDEXF.SYS if
-// the bitmap has been mutated since the last Flush (or since
-// OpenIndexBitmap, if Flush has never been called), and clears the dirty
-// flag. Calling Flush on a clean bitmap is a cheap no-op.
+// Flush writes back to INDEXF.SYS each in-memory index-bitmap block that
+// has been mutated since the last Flush (or since OpenIndexBitmap, if
+// Flush has never been called), and only those, then forgets them.
+// Calling Flush on a clean bitmap is a cheap no-op.
 func (ib *IndexBitmap) Flush() error {
-	if !ib.dirty {
+	if !ib.dirty.any() {
 		return nil
 	}
 
-	blocks := uint32(len(ib.bits)) / ondisk.BlockSize
 	buf := make([]byte, ondisk.BlockSize)
 
-	for i := uint32(0); i < blocks; i++ {
+	for _, i := range ib.dirty.sorted() {
 		vbn := uint32(ib.dev.Home.IndexBitmapVBN) + i
 
 		lbn, err := resolveExtentLBN(ib.dev.IndexFile.Extents, vbn)
@@ -253,7 +252,7 @@ func (ib *IndexBitmap) Flush() error {
 		}
 	}
 
-	ib.dirty = false
+	ib.dirty.clear()
 
 	return nil
 }

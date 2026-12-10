@@ -31,10 +31,15 @@ import (
 //
 // OpenBitmap reads all of this into memory once. FindFree/MarkAllocated/
 // MarkFree then operate purely in memory — nothing is written back to the
-// device until Flush is called. When to call it is the caller's choice
-// (see docs/PHASE-02.md's "Caching strategy" section): this package's
-// own operations (CreateFile, Extend, DeleteFile, ...) never flush, and
-// Volume.Dismount flushes every device's bitmaps as its first step. The
+// device until Flush is called. When to call it is mostly the caller's
+// choice (see docs/PHASE-02.md's "Caching strategy" section): this
+// package's own operations (CreateFile, DeleteFile, ...) don't flush,
+// and Volume.Dismount flushes every device's bitmaps as its first step.
+// The exceptions are Extend, which flushes the space it allocates (and an
+// extension header's slot) before writing the header that uses it, and
+// CreateHeader, which flushes a new header's slot before writing it,
+// since a file open for write may grow many times before it closes (see
+// Extend). Flush writes only the blocks changed since the last one. The
 // cmd/ods2 tool flushes after each command that allocates or frees, so
 // nothing it does is left dirty in memory; a long-lived caller that
 // leaves flushing to Dismount (an emulator keeping a volume mounted for a
@@ -60,12 +65,11 @@ type Bitmap struct {
 	// 1). Mutated in place by MarkAllocated/MarkFree.
 	bits []byte
 
-	// dirty is set by MarkAllocated/MarkFree and cleared by Flush. This
-	// package doesn't track dirtiness any more finely than "the whole
-	// bitmap" — Phase 2's design deliberately keeps this cache simple
-	// (see the type doc comment above), and a volume's bitmap is small
-	// enough that rewriting all of it on Flush is cheap.
-	dirty bool
+	// dirty records which blocks of bits MarkAllocated/MarkFree have
+	// changed since the last Flush, which writes only those blocks (see
+	// dirtyBlocks for why: a large volume's bitmap has hundreds of
+	// blocks, and one allocation changes one or two).
+	dirty dirtyBlocks
 }
 
 // OpenBitmap reads dev's storage bitmap (BITMAP.SYS) into memory, ready
@@ -274,7 +278,7 @@ func (bm *Bitmap) MarkAllocated(e ondisk.Extent) error {
 		ondisk.BitmapClear(bm.bits, c)
 	}
 
-	bm.dirty = true
+	bm.dirty.markBits(start, count)
 
 	return nil
 }
@@ -291,14 +295,14 @@ func (bm *Bitmap) MarkFree(e ondisk.Extent) error {
 		ondisk.BitmapSet(bm.bits, c)
 	}
 
-	bm.dirty = true
+	bm.dirty.markBits(start, count)
 
 	return nil
 }
 
-// Flush writes every in-memory bitmap block back to BITMAP.SYS if the
-// bitmap has been mutated since the last Flush (or since OpenBitmap, if
-// Flush has never been called), and clears the dirty flag. Calling Flush
+// Flush writes back to BITMAP.SYS each in-memory bitmap block that has
+// been mutated since the last Flush (or since OpenBitmap, if Flush has
+// never been called), and only those, then forgets them. Calling Flush
 // on a clean bitmap is a cheap no-op -- it does not re-write anything.
 //
 // The StorageControlBlock (VBN 1) is never rewritten here: this package's
@@ -307,14 +311,13 @@ func (bm *Bitmap) MarkFree(e ondisk.Extent) error {
 // demand rather than storing it persistently), so there is nothing in it
 // that a bitmap mutation would ever need to update.
 func (bm *Bitmap) Flush() error {
-	if !bm.dirty {
+	if !bm.dirty.any() {
 		return nil
 	}
 
-	blocks := uint32(len(bm.bits)) / ondisk.BlockSize
 	buf := make([]byte, ondisk.BlockSize)
 
-	for i := uint32(0); i < blocks; i++ {
+	for _, i := range bm.dirty.sorted() {
 		vbn := 2 + i // VBN 1 is the SCB; the bitmap bits start at VBN 2.
 
 		lbn, err := resolveExtentLBN(bm.file.Extents, vbn)
@@ -329,7 +332,7 @@ func (bm *Bitmap) Flush() error {
 		}
 	}
 
-	bm.dirty = false
+	bm.dirty.clear()
 
 	return nil
 }

@@ -193,6 +193,14 @@ policy:
   user-facing requirement this phase was asked to deliver, but is not the
   *only* flush point the way it is in the reference implementation.
 
+*(Later, December 2026:* `Extend` flushes too, the storage bitmap before
+any header maps the new space and the index file bitmap before an
+extension segment is written, and `CreateHeader` writes a new header's
+slot bit before the header, since a file stays open for write after it is
+made and grows many times before it closes. `Flush` writes only the blocks changed since the last
+one. A crash can then leak space, never leave a file's blocks marked
+free.)
+
 File headers and directory blocks are **not** cached at all in Phase 2 —
 they're written through immediately when modified (a header write is one
 512-byte block; a directory-block rewrite is at most a handful). This
