@@ -419,7 +419,7 @@ func extend(f *File, bm *Bitmap, ib *IndexBitmap, additionalBlocks uint32) error
 	// case the primary header's own map/ident content is unchanged, but
 	// its RecordAttributes still needs rewriting).
 	f.Header.RecordAttributes.HighestBlock += grown
-	
+
 	areas, err := existingAreas(f.Header)
 	if err != nil {
 		return fmt.Errorf("volume: extending file %v: %w", f.Header.Fid, err)
@@ -683,12 +683,15 @@ func linkNewExtensionSegment(dev *Device, container diskimage.WritableContainer,
 		return ondisk.FileHeader{}, ondisk.FileHeader{}, fmt.Errorf("encoding new extension segment's retrieval pointers: %w", err)
 	}
 
+	// A segment carries the file's owner and protection, as every header
+	// of a VMS file does: copied from the segment it extends, which has
+	// them from the primary.
 	segHeader := ondisk.FileHeader{
 		SegmentNumber:  tail.SegmentNumber + 1,
 		StructureLevel: ondisk.FileHeaderStructureLevel,
 		Fid:            segFid,
-		Owner:          dev.Home.VolumeOwner,
-		FileProtection: dev.Home.FileProtection,
+		Owner:          tail.Owner,
+		FileProtection: tail.FileProtection,
 		Backlink:       previousFid,
 	}
 
