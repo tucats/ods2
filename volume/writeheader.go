@@ -66,6 +66,10 @@ type NewFileHeader struct {
 	// header holds them (ondisk.EncodeACL); nil for none. A list too long
 	// to fit in the header beside the file's name is an error.
 	ACL []byte
+
+	// Requester is the tag passed to the volume's quota keeper with the
+	// new header's charge (quotacharge.go), and the new File's Requester.
+	Requester any
 }
 
 // CreateHeader allocates a free header slot from ib (see
@@ -97,11 +101,28 @@ type NewFileHeader struct {
 // is bumped to 1, since this project (matching IndexBitmap.FindFreeSlot's
 // own check) treats a stored Seq of 0 as meaning "this slot has never held a
 // file".
-func CreateHeader(dev *Device, ib *IndexBitmap, opts NewFileHeader) (*File, error) {
+func CreateHeader(dev *Device, ib *IndexBitmap, opts NewFileHeader) (_ *File, err error) {
 	container, ok := dev.Container.(diskimage.WritableContainer)
 	if !ok {
 		return nil, fmt.Errorf("volume: creating file header: device is not open for write")
 	}
+
+	owner := dev.Home.VolumeOwner
+	if opts.Owner != nil {
+		owner = *opts.Owner
+	}
+
+	// The header is charged to the owner first (quotacharge.go), and
+	// given back if the file isn't made.
+	if _, err := dev.charge(QuotaCharge{Kind: ChargeCreate, Owner: owner, Blocks: 1, Requester: opts.Requester}); err != nil {
+		return nil, fmt.Errorf("volume: creating file header: %w", err)
+	}
+
+	defer func() {
+		if err != nil {
+			dev.credit(owner, 1)
+		}
+	}()
 
 	fileNumber, err := ib.FindFreeSlot()
 	if err != nil {
@@ -121,11 +142,6 @@ func CreateHeader(dev *Device, ib *IndexBitmap, opts NewFileHeader) (*File, erro
 	recAttr.HighestBlock = 0
 	recAttr.EndOfFileBlock = 0
 	recAttr.FirstFreeByte = 0
-
-	owner := dev.Home.VolumeOwner
-	if opts.Owner != nil {
-		owner = *opts.Owner
-	}
 
 	protection := dev.Home.FileProtection
 	if opts.Protection != nil {
@@ -191,7 +207,7 @@ func CreateHeader(dev *Device, ib *IndexBitmap, opts NewFileHeader) (*File, erro
 		return nil, fmt.Errorf("volume: creating file header: recording the index file's end: %w", err)
 	}
 
-	return &File{Device: dev, Header: decoded}, nil
+	return &File{Device: dev, Header: decoded, Requester: opts.Requester}, nil
 }
 
 // nextFileFid builds the Fid a newly-allocated header slot (file number
@@ -343,8 +359,32 @@ func extend(f *File, bm *Bitmap, ib *IndexBitmap, additionalBlocks uint32) error
 		return fmt.Errorf("volume: extending file %v: additionalBlocks must be at least 1, got 0", f.Header.Fid)
 	}
 
-	newExtents, err := allocateExtents(bm, additionalBlocks)
+	// The blocks are charged to the file's owner before they're
+	// allocated (quotacharge.go): whole clusters, as many as asked, or as
+	// the keeper grants of them (a last extend into the overdraft may be
+	// cut). What isn't a whole cluster of the grant goes back.
+	owner := f.Header.Owner
+	cluster := max(bm.clusterSize, 1)
+	asked := (additionalBlocks + cluster - 1) / cluster * cluster
+
+	granted, err := dev.charge(QuotaCharge{Kind: ChargeExtend, Owner: owner, Blocks: asked, Requester: f.Requester, File: f})
 	if err != nil {
+		return fmt.Errorf("volume: extending file %v: %w", f.Header.Fid, err)
+	}
+
+	if whole := granted / cluster * cluster; whole < granted {
+		dev.credit(owner, granted-whole)
+		granted = whole
+	}
+
+	if granted == 0 {
+		return fmt.Errorf("volume: extending file %v: %w", f.Header.Fid, ErrDiskQuota)
+	}
+
+	newExtents, err := allocateExtents(bm, granted)
+	if err != nil {
+		dev.credit(owner, granted)
+
 		return fmt.Errorf("volume: extending file %v: %w", f.Header.Fid, err)
 	}
 
@@ -385,6 +425,10 @@ func extend(f *File, bm *Bitmap, ib *IndexBitmap, additionalBlocks uint32) error
 			if err != nil {
 				return fmt.Errorf("volume: extending file %v: %w", f.Header.Fid, err)
 			}
+
+			// The new header is charged too, and can't be refused: the
+			// blocks it maps were granted already.
+			_, _ = dev.charge(QuotaCharge{Kind: ChargeForced, Owner: owner, Blocks: 1, Requester: f.Requester, File: f})
 			// linkNewExtensionSegment just rewrote tail's own on-disk slot
 			// (to point ExtensionFid at the new segment) independently of
 			// the "tail == primary?" bookkeeping below -- if tail WAS the

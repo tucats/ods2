@@ -86,6 +86,13 @@ func freeFileStorage(dev *Device, primary ondisk.FileHeader, bm *Bitmap, ib *Ind
 		return fmt.Errorf("volume: freeing file %v: %w", primary.Fid, err)
 	}
 
+	// The owner gets back what the file was charged (quotacharge.go):
+	// every segment's blocks and a block for each header, all charged to
+	// the primary header's owner.
+	var given uint32
+
+	defer func() { dev.credit(primary.Owner, given) }()
+
 	for _, segment := range chain {
 		extents, err := segment.RetrievalPointers()
 		if err != nil {
@@ -96,11 +103,15 @@ func freeFileStorage(dev *Device, primary ondisk.FileHeader, bm *Bitmap, ib *Ind
 			if err := bm.MarkFree(e); err != nil {
 				return fmt.Errorf("volume: freeing file %v: freeing extent of segment %v: %w", primary.Fid, segment.Fid, err)
 			}
+
+			given += e.Count
 		}
 
 		if err := ib.MarkFree(segment.Fid.Number()); err != nil {
 			return fmt.Errorf("volume: freeing file %v: freeing header slot for segment %v: %w", primary.Fid, segment.Fid, err)
 		}
+
+		given++
 
 		// All zero but the sequence number (see above).
 		freed := make([]byte, ondisk.BlockSize)
@@ -334,7 +345,7 @@ func DeleteFile(dir *Directory, name string, version uint16, bm *Bitmap, ib *Ind
 		if err != nil {
 			return fmt.Errorf("volume: deleting %s;%d: %w", name, version, err)
 		}
-		
+
 		if !empty {
 			return fmt.Errorf("volume: deleting %s;%d: %w", name, version, ErrDirectoryNotEmpty)
 		}

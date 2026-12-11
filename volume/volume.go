@@ -50,6 +50,11 @@ type Device struct {
 	// file number: each one's shared File.
 	accessed map[uint32]*File
 
+	// Quotas is the keeper of the volume's disk quotas while they're on,
+	// nil while they're off (quotacharge.go): every allocation on the
+	// device is charged to its file's owner through it.
+	Quotas QuotaKeeper
+
 	// Operations count is an atomic counter for tracking block I/O operations.
 	operations atomic.Int64
 }
@@ -269,7 +274,7 @@ func (d *Device) Operations() int64 {
 // Operations returns the totla number of logical I/O operations for the volume.
 func (vol *Volume) Operations() int64 {
 	count := int64(0)
-	
+
 	for _, dev := range vol.Devices {
 		count += dev.Operations()
 	}

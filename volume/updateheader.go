@@ -56,7 +56,7 @@ func UpdateHeader(f *File, change func(h *ondisk.FileHeader, id *ondisk.Ident)) 
 	// The copies change edits. ident is a copy too, so a header without an
 	// IDENT area can be handed a throwaway one.
 	h := old
-	
+
 	ident := ondisk.Ident{}
 	if areas.Ident != nil {
 		ident = *areas.Ident
@@ -75,9 +75,40 @@ func UpdateHeader(f *File, change func(h *ondisk.FileHeader, id *ondisk.Ident)) 
 		areas.Ident = &ident
 	}
 
+	// A new owner takes on the file's charge (quotacharge.go), if its
+	// quota allows, and the old owner gets it back. A refusal leaves the
+	// header as it was; a keeper granting none lets the owner change with
+	// nothing charged.
+	var (
+		moved   bool
+		blocks  uint32
+		granted uint32
+	)
+
+	if h.Owner != old.Owner && f.Device.Quotas != nil {
+		if blocks, err = fileCharge(f.Device, old); err != nil {
+			return fmt.Errorf("volume: updating header of file %v: %w", old.Fid, err)
+		}
+
+		granted, err = f.Device.charge(QuotaCharge{Kind: ChargeOwner, Owner: h.Owner, Blocks: blocks, Requester: f.Requester, File: f})
+		if err != nil {
+			return fmt.Errorf("volume: updating header of file %v: %w", old.Fid, err)
+		}
+
+		moved = true
+	}
+
 	decoded, err := writeHeader(f.Device, container, old.Fid.Number(), h, areas)
 	if err != nil {
+		if moved {
+			f.Device.credit(h.Owner, granted)
+		}
+
 		return fmt.Errorf("volume: updating header of file %v: %w", old.Fid, err)
+	}
+
+	if moved {
+		f.Device.credit(old.Owner, blocks)
 	}
 
 	f.Header = decoded

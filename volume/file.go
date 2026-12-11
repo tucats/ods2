@@ -57,6 +57,13 @@ type File struct {
 	// share is the file's accessor counts, while it's accessed (see
 	// access.go): then this File is the one every accessor shares.
 	share sharing
+
+	// Requester is the tag a volume with disk quotas passes to its keeper
+	// with each charge for this file's growth or a change of its owner
+	// (quotacharge.go): whoever is using the file now. CreateHeader sets
+	// it from NewFileHeader's; a caller opening a file sets it. nil is no
+	// tag.
+	Requester any
 }
 
 // Blocks reports the file's length in virtual blocks (VBNs), as recorded
@@ -261,7 +268,7 @@ func buildFile(dev *Device, primary ondisk.FileHeader) (*File, error) {
 		if err != nil {
 			return nil, fmt.Errorf("following header extension chain for file %v: %w", header.Fid, err)
 		}
-		
+
 		header = nextHeader
 	}
 

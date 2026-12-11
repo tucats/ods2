@@ -72,11 +72,18 @@ func Truncate(f *File, bm *Bitmap, blocks uint32) error {
 		return fmt.Errorf("volume: truncating file %v: %w", f.Header.Fid, err)
 	}
 
+	var given uint32
+
 	for _, e := range freed {
 		if err := bm.MarkFree(e); err != nil {
 			return fmt.Errorf("volume: truncating file %v: freeing its blocks: %w", f.Header.Fid, err)
 		}
+
+		given += e.Count
 	}
+
+	// The owner gets the blocks back (quotacharge.go).
+	f.Device.credit(f.Header.Owner, given)
 
 	f.Header = decoded
 	f.Extents = f.Extents[:0]

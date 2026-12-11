@@ -217,14 +217,27 @@ func (w *Writer) Put(record []byte) error {
 		}
 	}
 
-	if err := w.startRecord(record); err != nil {
+	// A record that can't be written (its block refused by a disk quota,
+	// or by a full volume) isn't written at all, as VMS's RMS leaves it:
+	// the Writer goes back to where it was, so the next Put starts the
+	// record again in the same place. Blocks written past that point
+	// meanwhile lie beyond the end of file.
+	savedVBN, savedBuf := w.vbn, append([]byte(nil), w.buf...)
+
+	undo := func(err error) error {
+		w.vbn, w.buf = savedVBN, append(w.buf[:0], savedBuf...)
+
 		return err
+	}
+
+	if err := w.startRecord(record); err != nil {
+		return undo(err)
 	}
 
 	start := w.offset()
 
 	if err := w.put(record); err != nil {
-		return err
+		return undo(err)
 	}
 
 	w.recordOffset = start

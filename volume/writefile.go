@@ -80,6 +80,12 @@ func (f *File) WriteBlock(vbn uint32, data []byte) error {
 		if err := Extend(f, f.bm, f.ib, max(vbn-f.Blocks(), f.ExtendQuantity)); err != nil {
 			return fmt.Errorf("volume: WriteBlock: extending file %v: %w", f.Header.Fid, err)
 		}
+
+		// An extend a disk quota cut short (quotacharge.go) may stop
+		// before vbn; the blocks it did give are the file's to write.
+		if vbn > f.Blocks() {
+			return fmt.Errorf("volume: WriteBlock: extending file %v: %w", f.Header.Fid, ErrDiskQuota)
+		}
 	}
 
 	container, ok := f.Device.Container.(diskimage.WritableContainer)
@@ -283,6 +289,10 @@ type NewFileProfile struct {
 	// ACL is the file's access control list, its entries packed as a
 	// header holds them (ondisk.EncodeACL); nil for none.
 	ACL []byte
+
+	// Requester is the tag passed to the volume's quota keeper with the
+	// file's charges (quotacharge.go), and the new File's Requester.
+	Requester any
 }
 
 // CreateFileVersionWith is CreateFileVersion giving the new file the owner,
@@ -321,6 +331,7 @@ func (vol *Volume) CreateFileVersionWith(dir *Directory, name string, version ui
 		Owner:            profile.Owner,
 		Protection:       profile.Protection,
 		ACL:              profile.ACL,
+		Requester:        profile.Requester,
 	})
 
 	if err != nil {
@@ -435,6 +446,6 @@ func excessVersions(entries []ondisk.DirEntry, name string, keep uint16) []uint1
 	}
 
 	sort.Slice(versions, func(i, j int) bool { return versions[i] < versions[j] })
-	
+
 	return versions[:len(versions)-int(keep)]
 }

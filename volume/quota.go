@@ -613,6 +613,10 @@ func extendContiguous(f *File, blocks uint32) error {
 	current := old[0]
 	next := current.StartLBN + current.Count
 
+	// Charged to the file's owner, as any file's growth, and never
+	// refused (quotacharge.go): the quota file must take its entries.
+	_, _ = dev.charge(QuotaCharge{Kind: ChargeForced, Owner: f.Header.Owner, Blocks: grow, Requester: f.Requester, File: f})
+
 	var (
 		extent ondisk.Extent
 		moved  bool

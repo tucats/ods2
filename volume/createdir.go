@@ -50,6 +50,10 @@ type DirectoryOptions struct {
 	// Allocation is how many blocks to give the directory at once, rounded
 	// up to the volume's cluster size; 0 means 1, VMS's /ALLOCATION default.
 	Allocation uint32
+
+	// Requester is the tag passed to the volume's quota keeper with the
+	// directory's charges (quotacharge.go): its header and first blocks.
+	Requester any
 }
 
 // CreateDirectory creates a brand-new subdirectory named name inside
@@ -123,6 +127,7 @@ func (vol *Volume) CreateDirectory(parent *Directory, name string, opts Director
 		Owner:      opts.Owner,
 		Protection: opts.Protection,
 		ACL:        opts.ACL,
+		Requester:  opts.Requester,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("volume: creating directory %s;%d: %w", name, version, err)
@@ -169,7 +174,7 @@ func (d *Directory) initialize(container diskimage.WritableContainer, bm *Bitmap
 
 	// relocate allocates a contiguous run and frees the old one, which for
 	// a new directory is nothing at all.
-	if err := d.relocate(container, bm, blocks); err != nil {
+	if err := d.relocate(container, bm, blocks, ChargeCreate); err != nil {
 		return err
 	}
 

@@ -297,7 +297,7 @@ func (d *Directory) insert(name string, version uint16, fid ondisk.Fid, newNameL
 	}
 
 	if needed := uint32(len(blocks)); needed > d.Blocks() {
-		if err := d.relocate(container, bm, needed); err != nil {
+		if err := d.relocate(container, bm, needed, ChargeForced); err != nil {
 			return fmt.Errorf("volume: inserting %s;%d: extending directory: %w", name, version, err)
 		}
 
@@ -442,25 +442,47 @@ func (d *Directory) SetNameVersionLimit(name string, limit uint16) error {
 // VMS, relocate moves the directory instead. The caller (Insert) then
 // writes every block of the directory's new content, so nothing is
 // copied here, and flushes bm. The new blocks are zeroed first.
-func (d *Directory) relocate(container diskimage.WritableContainer, bm *Bitmap, blocks uint32) error {
+//
+// The blocks the directory grows by are charged to its owner
+// (quotacharge.go) as kind says: ChargeCreate for a new directory's
+// first blocks, which the owner's quota may refuse, ChargeForced for a
+// directory growing as entries are made in it, which nothing refuses
+// (whether VMS refuses it is unconfirmed).
+func (d *Directory) relocate(container diskimage.WritableContainer, bm *Bitmap, blocks uint32, kind ChargeKind) error {
 	if d.Header.ExtensionFid.Number() != 0 {
 		return fmt.Errorf("directory %v has extension headers, which a directory can't", d.Header.Fid)
 	}
 
 	clusters := (blocks + bm.clusterSize - 1) / bm.clusterSize
 
+	old, err := d.Header.RetrievalPointers()
+	if err != nil {
+		return fmt.Errorf("decoding the directory's retrieval pointers: %w", err)
+	}
+
+	var had uint32
+	for _, e := range old {
+		had += e.Count
+	}
+
+	var charged uint32
+	if grow := clusters * bm.clusterSize; grow > had {
+		if charged, err = d.Device.charge(QuotaCharge{Kind: kind, Owner: d.Header.Owner, Blocks: grow - had, Requester: d.Requester, File: d.File}); err != nil {
+			return err
+		}
+	}
+
 	extent, err := bm.FindFree(clusters)
 	if err != nil {
+		d.Device.credit(d.Header.Owner, charged)
+
 		return err
 	}
 
 	if err := bm.MarkAllocated(extent); err != nil {
-		return err
-	}
+		d.Device.credit(d.Header.Owner, charged)
 
-	old, err := d.Header.RetrievalPointers()
-	if err != nil {
-		return fmt.Errorf("decoding the directory's retrieval pointers: %w", err)
+		return err
 	}
 
 	areas, err := existingAreas(d.Header)
