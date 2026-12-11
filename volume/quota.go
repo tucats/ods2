@@ -384,14 +384,17 @@ func (q *QuotaFile) Add(owner ondisk.Uic, permQuota, overdraft, usage uint32) (o
 // Find is the first entry sel picks at or after slot context (0 to
 // start), and the context that goes on past it: IO$_ACPCONTROL's examine,
 // FIB$L_WCC being the context. No entry left is an error wrapping
-// ErrNoQuotaEntry.
+// ErrNoQuotaEntry, the context then the file's number of records (every
+// one looked at).
 //
-// The context is a slot number plus one, govax's choice (VMS's is
-// unconfirmed): a program only passes back what it was given.
+// The context is the entry's record number, counting from 1 (its slot
+// plus one), as VMS 7.1's FIB$L_WCC was: a walk of a file whose sixth to
+// eighth records matched gave 6, 7, and 8, then 16, a block's records,
+// with SS$_NODISKQUOTA.
 func (q *QuotaFile) Find(sel QuotaSelector, context uint32) (ondisk.QuotaRecord, uint32, error) {
 	slot, err := q.find(sel, context)
 	if err != nil {
-		return ondisk.QuotaRecord{}, context, err
+		return ondisk.QuotaRecord{}, q.endContext(context), err
 	}
 
 	return q.records[slot], uint32(slot) + 1, nil
@@ -408,12 +411,20 @@ func (q *QuotaFile) find(sel QuotaSelector, context uint32) (int, error) {
 	return 0, fmt.Errorf("volume: quota entry %v: %w", sel.Owner, ErrNoQuotaEntry)
 }
 
+// endContext is the context a search from context that found nothing
+// leaves: the number of records, every one looked at, or context itself
+// if it was past them already.
+func (q *QuotaFile) endContext(context uint32) uint32 {
+	return max(context, uint32(len(q.records)))
+}
+
 // Modify changes the first entry sel picks at or after context as change
-// says, and returns it changed with the context past it, as Find.
+// says, and returns it changed with the context past it, as Find (and
+// Find's context when there is none).
 func (q *QuotaFile) Modify(sel QuotaSelector, context uint32, change QuotaChange) (ondisk.QuotaRecord, uint32, error) {
 	slot, err := q.find(sel, context)
 	if err != nil {
-		return ondisk.QuotaRecord{}, context, err
+		return ondisk.QuotaRecord{}, q.endContext(context), err
 	}
 
 	r := &q.records[slot]
@@ -439,12 +450,13 @@ func (q *QuotaFile) Modify(sel QuotaSelector, context uint32, change QuotaChange
 
 // Remove frees the first entry sel picks at or after context, zeroing its
 // whole record as VMS does, and returns the entry as it was, with the
-// context past it, as Find. The file never shrinks. [0,0]'s entry may be
+// context past it, as Find (and Find's context when there is none). The
+// file never shrinks. [0,0]'s entry may be
 // removed (VMS 7.1's could, though the manual says not).
 func (q *QuotaFile) Remove(sel QuotaSelector, context uint32) (ondisk.QuotaRecord, uint32, error) {
 	slot, err := q.find(sel, context)
 	if err != nil {
-		return ondisk.QuotaRecord{}, context, err
+		return ondisk.QuotaRecord{}, q.endContext(context), err
 	}
 
 	removed := q.records[slot]

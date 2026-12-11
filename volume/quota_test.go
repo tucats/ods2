@@ -296,6 +296,11 @@ func TestQuotaEntries(t *testing.T) {
 	for {
 		r, next, err := q.Find(QuotaSelector{Owner: uic(0o300, 0), AllMembers: true}, context)
 		if errors.Is(err, ErrNoQuotaEntry) {
+			// The walk's end leaves the record count, as VMS 7.1's did.
+			if next != uint32(len(q.records)) {
+				t.Errorf("the walk's end context %d, want %d", next, len(q.records))
+			}
+
 			break
 		} else if err != nil {
 			t.Fatal(err)
