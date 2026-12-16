@@ -257,7 +257,10 @@ func (q *QuotaFile) load() error {
 		return fmt.Errorf("%w: the end of file is not at a block's end", ErrBadQuotaFile)
 	}
 
-	used := f.UsedBlocks()
+	// The end of file is the header's, which a damaged or forged volume can
+	// set to 4 billion blocks: room for 64 billion records. The records are
+	// read only from the blocks the file's map holds.
+	used := min(f.UsedBlocks(), mappedBlocks(f))
 	buf := make([]byte, ondisk.BlockSize)
 	q.records = make([]ondisk.QuotaRecord, 0, used*ondisk.QuotaRecordsPerBlock)
 

@@ -140,7 +140,19 @@ func loadBitmap(dev *Device) (*Bitmap, error) {
 	// file, is only ever allocated in whole blocks, so the bits for the
 	// volume's last few clusters typically share a block with some
 	// trailing, meaningless padding bits.
-	totalClusters := (scb.VolumeSize + clusterSize - 1) / clusterSize
+	//
+	// The volume's size is the storage control block's, a longword on the
+	// volume, which nothing else checks: a damaged or forged volume can
+	// claim 4 billion blocks, a bitmap of 512 MB, on a container of a few
+	// thousand. The bitmap is for the blocks the container holds, the
+	// smaller of the two, as ANALYZE/DISK_STRUCTURE takes them. The sum is
+	// taken in 64 bits, so a size near the top can't wrap.
+	volumeSize := uint64(scb.VolumeSize)
+	if dev.Container != nil {
+		volumeSize = min(volumeSize, uint64(dev.Container.Blocks()))
+	}
+
+	totalClusters := uint32((volumeSize + uint64(clusterSize) - 1) / uint64(clusterSize))
 	bitmapBytes := (totalClusters + 7) / 8
 	bitmapBlocks := (bitmapBytes + ondisk.BlockSize - 1) / ondisk.BlockSize
 

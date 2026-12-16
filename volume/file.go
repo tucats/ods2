@@ -1,6 +1,7 @@
 package volume
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/tucats/ods2/ondisk"
@@ -208,6 +209,10 @@ func readExtents(dev *Device, extents []ExtentLocation, vbn uint32) ([]byte, err
 	return buf, nil
 }
 
+// ErrBadExtension is a file whose chain of extension headers is out of
+// order: a damaged volume's.
+var ErrBadExtension = errors.New("volume: extension headers out of order")
+
 // buildFile resolves a file's complete Extents list starting from its
 // already-decoded primary header, following Header.ExtensionFid across as
 // many additional header segments as needed.
@@ -267,6 +272,18 @@ func buildFile(dev *Device, primary ondisk.FileHeader) (*File, error) {
 		nextHeader, err := readFileHeaderViaIndex(dev, indexExtents, header.ExtensionFid)
 		if err != nil {
 			return nil, fmt.Errorf("following header extension chain for file %v: %w", header.Fid, err)
+		}
+
+		// Each extension header's segment number is one more than the
+		// header before it, as VMS numbers them and CreateHeader's
+		// extensions are numbered. A chain that isn't is damaged: one that
+		// comes back to a header it has been to (a header that is its own
+		// extension) would be followed forever, its map appended each
+		// time. The 16-bit segment number bounds the chain at 65,536
+		// headers besides.
+		if nextHeader.SegmentNumber != header.SegmentNumber+1 || header.SegmentNumber == 0xFFFF {
+			return nil, fmt.Errorf("%w: file %v's extension header %v is segment %d after segment %d",
+				ErrBadExtension, primary.Fid, header.ExtensionFid, nextHeader.SegmentNumber, header.SegmentNumber)
 		}
 
 		header = nextHeader

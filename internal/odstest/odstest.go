@@ -75,6 +75,7 @@ func (m *MemContainer) Close() error   { return nil }
 const (
 	fhOffIdOffset  = 0
 	fhOffMpOffset  = 1
+	fhOffSegNum    = 4
 	fhOffFid       = 8
 	fhOffExtFid    = 14
 	fhOffRecAttr   = 20
@@ -145,6 +146,10 @@ func BuildHomeBlockBytes(t testing.TB, f HomeBlockFixture) []byte {
 type FileHeaderFixture struct {
 	Fid          ondisk.Fid
 	ExtensionFid ondisk.Fid
+
+	// SegmentNumber is 0 for a primary header, and one more than the
+	// header before it for each extension header in a chain.
+	SegmentNumber uint16
 
 	// IdentOffset must be > 39 for volume.File.ReadBlock to honor
 	// HighWaterMark at all (see ondisk.FileHeader.IdentOffset's
@@ -243,6 +248,7 @@ func BuildFileHeaderBytes(t testing.TB, f FileHeaderFixture) []byte {
 
 	putFidAt(b, fhOffFid, f.Fid)
 	putFidAt(b, fhOffExtFid, f.ExtensionFid)
+	binary.LittleEndian.PutUint16(b[fhOffSegNum:], f.SegmentNumber)
 
 	binary.LittleEndian.PutUint32(b[fhOffFileChar:], f.FileChar)
 	binary.LittleEndian.PutUint32(b[fhOffHighwater:], f.HighWaterMark)

@@ -728,3 +728,45 @@ func TestExtensionHeaderKeepsOwner(t *testing.T) {
 		t.Errorf("extension header owner %v protection %#x; want the file's, %v %#x", seg.Owner, seg.FileProtection, user, f.Header.FileProtection)
 	}
 }
+
+// TestOpenQuotaFileForgedEndOfFile: a quota file whose end of file claims 4
+// billion blocks is read for the blocks its map holds, not given room for 64
+// billion records (SECURITY.md in govax, S2-7).
+func TestOpenQuotaFileForgedEndOfFile(t *testing.T) {
+	tv := newQuotaTestVolume(t, 1)
+
+	q, err := CreateQuotaFile(tv.vol, system, QuotaFileProtection)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fid := q.Fid()
+	mapped := mappedBlocks(q.File())
+
+	if err := q.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := tv.vol.OpenFID(fid)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	err = UpdateHeader(f, func(h *ondisk.FileHeader, _ *ondisk.Ident) {
+		h.RecordAttributes.EndOfFileBlock = 0xFFFFFF00
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	q, err = OpenQuotaFileFid(tv.vol, fid)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer func() { _ = q.Close() }()
+
+	if got, most := cap(q.records), int(mapped)*ondisk.QuotaRecordsPerBlock; got > most {
+		t.Errorf("room for %d records in a file of %d blocks", got, mapped)
+	}
+}

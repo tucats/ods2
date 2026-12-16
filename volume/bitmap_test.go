@@ -376,3 +376,32 @@ func TestBitmapFreeClustersAndLargestRun(t *testing.T) {
 		t.Error("a full bitmap has free clusters")
 	}
 }
+
+// TestOpenBitmapForgedVolumeSize: a storage control block claiming 4 billion
+// blocks on a container of 300 gives a bitmap of the container's clusters,
+// not one of 512 MB (SECURITY.md in govax, S2-7).
+func TestOpenBitmapForgedVolumeSize(t *testing.T) {
+	dev, container := newWritableTestVolume(t)
+	installTestBitmap(t, container, testFreeClusters)
+
+	scb, err := ondisk.EncodeStorageControlBlock(ondisk.StorageControlBlock{
+		ClusterSize: testClusterSize,
+		VolumeSize:  0xFFFFFFFF,
+	})
+	if err != nil {
+		t.Fatalf("EncodeStorageControlBlock: %v", err)
+	}
+
+	if err := container.WriteBlock(testBitmapSCBLBN, scb); err != nil {
+		t.Fatalf("WriteBlock(SCB): %v", err)
+	}
+
+	bm, err := OpenBitmap(dev)
+	if err != nil {
+		t.Fatalf("OpenBitmap: %v", err)
+	}
+
+	if want := (container.Blocks() + testClusterSize - 1) / testClusterSize; bm.totalClusters != want || len(bm.bits) > ondisk.BlockSize {
+		t.Errorf("%d clusters in %d bytes, want %d", bm.totalClusters, len(bm.bits), want)
+	}
+}

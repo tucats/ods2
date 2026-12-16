@@ -2,6 +2,7 @@ package volume
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
 	"github.com/tucats/ods2/internal/odstest"
@@ -191,6 +192,7 @@ func TestOpenFIDFollowsExtensionHeaderChain(t *testing.T) {
 	}))
 	c.PutBlock(fileHeaderLBN(extensionFid.Num), odstest.BuildFileHeaderBytes(t, odstest.FileHeaderFixture{
 		Fid:            extensionFid,
+		SegmentNumber:  1,
 		MapOffsetWords: 55,
 		MapBytes:       odstest.EncodeExtentFormat2(2, 220),
 	}))
@@ -228,5 +230,60 @@ func TestReadExtentsPastEndOfFile(t *testing.T) {
 	extents := []ExtentLocation{{Extent: ondisk.Extent{Count: 2, StartLBN: 100}}}
 	if _, err := readExtents(&Device{}, extents, 3); err == nil {
 		t.Fatal("readExtents past the end of a file's extents: want error, got nil")
+	}
+}
+
+// TestOpenFIDRefusesExtensionLoop: a chain of extension headers whose segment
+// numbers don't go up by one is damaged, refused rather than followed. A
+// header that is its own extension would otherwise be followed forever, its
+// map appended each time (SECURITY.md in govax, S2-7); so would two that
+// name each other, and a chain that skips or repeats a number is out of
+// order all the same.
+func TestOpenFIDRefusesExtensionLoop(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		segments [2]uint16 // the two headers' segment numbers
+		next     uint16    // the second header's extension: 0 none, else a file number
+	}{
+		{"its own extension", [2]uint16{0, 0}, 0},
+		{"each other's", [2]uint16{0, 1}, 30},
+		{"a number skipped", [2]uint16{0, 2}, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			vol, c := newTestVolume(t)
+
+			first := ondisk.Fid{Num: 30, Seq: 1}
+			second := ondisk.Fid{Num: 31, Seq: 1}
+
+			ext := second
+			if test.name == "its own extension" {
+				ext = first
+			}
+
+			c.PutBlock(fileHeaderLBN(first.Num), odstest.BuildFileHeaderBytes(t, odstest.FileHeaderFixture{
+				Fid:            first,
+				ExtensionFid:   ext,
+				SegmentNumber:  test.segments[0],
+				MapOffsetWords: 55,
+				MapBytes:       odstest.EncodeExtentFormat2(1, 220),
+			}))
+
+			var back ondisk.Fid
+			if test.next != 0 {
+				back = ondisk.Fid{Num: test.next, Seq: 1}
+			}
+
+			c.PutBlock(fileHeaderLBN(second.Num), odstest.BuildFileHeaderBytes(t, odstest.FileHeaderFixture{
+				Fid:            second,
+				ExtensionFid:   back,
+				SegmentNumber:  test.segments[1],
+				MapOffsetWords: 55,
+				MapBytes:       odstest.EncodeExtentFormat2(1, 221),
+			}))
+
+			if _, err := vol.OpenFID(first); !errors.Is(err, ErrBadExtension) {
+				t.Errorf("OpenFID: %v, want ErrBadExtension", err)
+			}
+		})
 	}
 }
