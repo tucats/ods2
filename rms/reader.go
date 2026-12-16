@@ -27,6 +27,14 @@ import (
 // caller (ultimately, the `copy` command), not with this package.
 var ErrCorruptRecord = errors.New("rms: corrupt record")
 
+// ErrRecordTooBig is what Next returns, with the record's first bytes, for
+// a stream record longer than the Reader's MaxRecord (SetMaxRecord): the
+// record is cut there, and the rest of it, up to its delimiter, is passed
+// over without being kept, so the next call reads the record after it.
+// RMS's $GET can't return a record longer than its buffer either
+// (RMS$_RTB); the caller says what that means for it.
+var ErrRecordTooBig = errors.New("rms: record too large")
+
 // ErrNotSequential is what NewReader, NewReaderFrom, and NewWriter return
 // for a file whose organization isn't sequential. A relative or indexed
 // file's blocks aren't a sequence of records: its buckets, cells, and
@@ -52,6 +60,21 @@ type Reader struct {
 
 	// recordOffset is where the record Next last returned starts.
 	recordOffset int64
+
+	// maxRecord is the longest stream record Next returns whole, 0 for no
+	// limit (SetMaxRecord).
+	maxRecord int
+}
+
+// SetMaxRecord sets the longest stream record Next returns whole: n bytes,
+// or no limit for 0 (a new Reader's). A stream record has no length of its
+// own, only a delimiter, so without a limit one with no delimiter is the
+// whole rest of the file, held in memory at once: a file of 500 MB with no
+// line feed is one record of 500 MB (govax's SECURITY.md, survey 2, S2-9).
+// A longer record is cut at n bytes, with ErrRecordTooBig. Variable,
+// VFC, and fixed records carry their sizes, words, and aren't affected.
+func (r *Reader) SetMaxRecord(n int) {
+	r.maxRecord = max(n, 0)
 }
 
 // RecordOffset is the byte offset in the file at which the record Next
@@ -185,7 +208,7 @@ func (r *Reader) Next() ([]byte, error) {
 	start := r.stream.offset()
 
 	rec, err := r.next()
-	if err == nil {
+	if err == nil || errors.Is(err, ErrRecordTooBig) {
 		r.recordOffset = start
 	}
 
@@ -338,6 +361,18 @@ const (
 func (r *Reader) nextStream(kind streamDelim) ([]byte, error) {
 	var record []byte
 
+	// over is set once the record has passed the Reader's limit: its bytes
+	// after that are read to find its end, not kept (SetMaxRecord).
+	over := false
+
+	done := func(rec []byte) ([]byte, error) {
+		if over {
+			return rec, ErrRecordTooBig
+		}
+
+		return rec, nil
+	}
+
 	for {
 		b, err := r.stream.ReadByte()
 		if err != nil {
@@ -348,7 +383,7 @@ func (r *Reader) nextStream(kind streamDelim) ([]byte, error) {
 				// The file's last record has no trailing delimiter.
 				// That's normal for a stream file — nothing requires a
 				// final line ending — not corruption.
-				return record, nil
+				return done(record)
 			}
 
 			return nil, fmt.Errorf("%w: %v", ErrCorruptRecord, err)
@@ -357,11 +392,11 @@ func (r *Reader) nextStream(kind streamDelim) ([]byte, error) {
 		switch kind {
 		case streamDelimLF:
 			if b == '\n' {
-				return record, nil
+				return done(record)
 			}
 		case streamDelimCR:
 			if b == '\r' {
-				return record, nil
+				return done(record)
 			}
 		case streamDelimCRLF:
 			switch b {
@@ -372,15 +407,25 @@ func (r *Reader) nextStream(kind streamDelim) ([]byte, error) {
 			case '\r':
 				next, err := r.stream.ReadByte()
 				if err == nil && next == '\n' {
-					return record, nil
+					return done(record)
 				}
 
 				if err == nil {
 					r.stream.seek(r.stream.offset() - 1) // data: look at it again
 				}
 			case '\n', '\v', '\f':
+				if over {
+					return done(record)
+				}
+
 				return append(record, b), nil
 			}
+		}
+
+		if r.maxRecord > 0 && len(record) >= r.maxRecord {
+			over = true
+
+			continue
 		}
 
 		record = append(record, b)

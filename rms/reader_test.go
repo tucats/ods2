@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/tucats/ods2/internal/odstest"
@@ -442,5 +443,67 @@ func TestNewReaderRejectsUnsupportedFormat(t *testing.T) {
 
 	if _, err := NewReader(f); err == nil {
 		t.Fatal("NewReader with an unsupported format: want error, got nil")
+	}
+}
+
+// TestReaderMaxRecord: with SetMaxRecord, a stream record longer than the limit
+// comes back cut there with ErrRecordTooBig, the rest of it passed over, and
+// the next record read whole; one exactly the limit is no error. Without a
+// limit (a new Reader's) the long record is whole. Each stream format.
+func TestReaderMaxRecord(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		format ondisk.RecordFormat
+		end    string
+	}{
+		{"LF", ondisk.RecordFormatStreamLF, "\n"},
+		{"CR", ondisk.RecordFormatStreamCR, "\r"},
+		{"CRLF", ondisk.RecordFormatStreamCRLF, "\r\n"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			long := strings.Repeat("x", 1000)
+			text := "ABCD" + test.end + long + test.end + "EFGHIJ" + test.end + long
+			data := []byte(text)
+			attr := ondisk.RecAttr{Format: test.format, EndOfFileBlock: uint32(len(data)/ondisk.BlockSize) + 1, FirstFreeByte: uint16(len(data) % ondisk.BlockSize)}
+			padded := make([]byte, (len(data)/ondisk.BlockSize+1)*ondisk.BlockSize)
+			copy(padded, data)
+
+			r, err := NewReaderFrom(BytesSource(padded), attr)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			r.SetMaxRecord(6)
+
+			for i, want := range []struct {
+				rec string
+				err error
+			}{
+				{"ABCD", nil},
+				{"xxxxxx", ErrRecordTooBig},
+				{"EFGHIJ", nil},
+				{"xxxxxx", ErrRecordTooBig},
+			} {
+				rec, err := r.Next()
+				if string(rec) != want.rec || !errors.Is(err, want.err) && err != want.err {
+					t.Errorf("record %d: %q, %v; want %q, %v", i, rec, err, want.rec, want.err)
+				}
+			}
+
+			if _, err := r.Next(); err != io.EOF {
+				t.Errorf("after the last record: %v", err)
+			}
+
+			whole, err := NewReaderFrom(BytesSource(padded), attr)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			_, _ = whole.Next()
+
+			if rec, err := whole.Next(); err != nil || string(rec) != long {
+				t.Errorf("without a limit: %d bytes, %v", len(rec), err)
+			}
+		})
 	}
 }
