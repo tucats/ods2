@@ -20,9 +20,10 @@ const HomeBlockFormatID = "DECFILE11B"
 
 // Volume characteristic bits, found in HomeBlock.VolumeCharacteristics:
 // what INITIALIZE's and SET VOLUME's qualifiers of the same names set.
-// Their places are those the Files-11 structure is commonly described
-// with; govax's probe of SET VOLUME (testdata/vol194 in govax) sets each
-// on VMS and reads the home block back.
+// govax's probe of SET VOLUME (testdata/vol194 in govax) set each on VMS
+// 7.1 and read the home block back: /DATA_CHECK=READ 01, /DATA_CHECK
+// (=WRITE) 02, /ERASE_ON_DELETE 04, /NOHIGHWATER_MARKING 08.
+// VchClassProt is the one it didn't set.
 const (
 	VchReadCheck   uint16 = 0x01 // read every block back after writing it (/DATA_CHECK=READ)
 	VchWriteCheck  uint16 = 0x02 // check every write (/DATA_CHECK=WRITE)

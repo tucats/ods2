@@ -15,7 +15,8 @@ import (
 //	0:  longword  XOR check of bytes 4 to the last whole longword
 //	4:  longword  0
 //	8:  longword  total length, these 24 bytes and the items
-//	12: 12 bytes  06 00 02 00, then zeros
+//	12: word      the number of items (6 from INITIALIZE, 7 with an ACL)
+//	14: 10 bytes  02 00, then zeros
 //	24: items, each a word type, a word length (counting these four
 //	    bytes), and the value
 //
@@ -37,8 +38,14 @@ const (
 	// and its other bits set.
 	ProfileProtection uint16 = 0x09
 
-	// ProfileLabel is the volume's label, its text without padding.
+	// ProfileLabel is the volume's label, its text without padding: the
+	// label INITIALIZE gave the volume, which SET VOLUME/LABEL leaves.
 	ProfileLabel uint16 = 0x14
+
+	// ProfileACL is an entry of the volume's ACL: an ACE in VMS's form
+	// (its length byte, type byte, flags word, access longword, and
+	// identifier), placed before the label's item.
+	ProfileACL uint16 = 0x0E
 )
 
 // volumeProfileHeader is the size of the profile's fixed header, before
@@ -162,7 +169,8 @@ func profileCheck(b []byte) uint32 {
 }
 
 // Encode is the profile as SECURITY.SYS's first block holds it, padded
-// with zeros to a block, its total length and check computed. A profile
+// with zeros to a block, its item count, total length, and check
+// computed. A profile
 // that doesn't fit a block, or an item longer than a length word can
 // say, is an error.
 func (p VolumeProfile) Encode() ([]byte, error) {
@@ -183,6 +191,11 @@ func (p VolumeProfile) Encode() ([]byte, error) {
 		return nil, fmt.Errorf("ondisk: volume profile is %d bytes, more than a block", len(b))
 	}
 
+	if len(p.Items) > 0xFFFF {
+		return nil, fmt.Errorf("ondisk: volume profile has %d items", len(p.Items))
+	}
+
+	binary.LittleEndian.PutUint16(b[12:], uint16(len(p.Items)))
 	binary.LittleEndian.PutUint32(b[8:], uint32(len(b)))
 	binary.LittleEndian.PutUint32(b[0:], profileCheck(b))
 
@@ -293,4 +306,43 @@ func (p VolumeProfile) Label() (string, bool) {
 // SetLabel gives the profile the label label, without its padding.
 func (p *VolumeProfile) SetLabel(label string) {
 	p.SetItem(ProfileLabel, []byte(strings.TrimRight(label, " ")))
+}
+
+// ACL is the volume's ACL: the values of its ProfileACL items, in order,
+// one after another (each an ACE with its own length).
+func (p VolumeProfile) ACL() []byte {
+	var raw []byte
+
+	for _, item := range p.Items {
+		if item.Type == ProfileACL {
+			raw = append(raw, item.Value...)
+		}
+	}
+
+	return raw
+}
+
+// SetACL makes aces, each an ACE in VMS's form, the volume's ACL: an item
+// for each, where VMS 7.1 put its one (before the label's item, or at
+// the end without one), and none for an empty ACL. An item for each ACE
+// is unconfirmed, VMS having been seen with one ACE only.
+func (p *VolumeProfile) SetACL(aces [][]byte) {
+	p.RemoveItem(ProfileACL)
+
+	items := make([]ProfileItem, 0, len(aces))
+	for _, ace := range aces {
+		items = append(items, ProfileItem{Type: ProfileACL, Value: append([]byte(nil), ace...)})
+	}
+
+	at := len(p.Items)
+
+	for i, item := range p.Items {
+		if item.Type == ProfileLabel {
+			at = i
+
+			break
+		}
+	}
+
+	p.Items = append(p.Items[:at], append(items, p.Items[at:]...)...)
 }

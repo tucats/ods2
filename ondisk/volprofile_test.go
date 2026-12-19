@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"testing"
 )
 
@@ -166,5 +167,84 @@ func TestVolumeProfileTooLarge(t *testing.T) {
 
 	if _, err := p.Encode(); err == nil {
 		t.Error("Encode of a profile past a block succeeded")
+	}
+}
+
+// TestVolumeProfileItemCount: Encode writes the item count VMS keeps in
+// header word 12, 6 from INITIALIZE and 7 once an ACE is added, as VMS
+// 7.1 wrote them (govax's testdata/vol194, G01).
+func TestVolumeProfileItemCount(t *testing.T) {
+	p := NewVolumeProfile(Uic{Group: 1, Member: 4}, 0, "SCR191")
+
+	b, err := p.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := binary.LittleEndian.Uint16(b[12:]); got != 6 {
+		t.Errorf("count = %d, want 6", got)
+	}
+
+	// The ACE and its place: before the label's item.
+	ace := []byte{0x0C, 0x01, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x81, 0x00, 0x80, 0x00}
+	label := p.Items[len(p.Items)-1]
+	p.Items = append(p.Items[:len(p.Items)-1], ProfileItem{Type: ProfileACL, Value: ace}, label)
+
+	b, err = p.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got := binary.LittleEndian.Uint16(b[12:]); got != 7 {
+		t.Errorf("count with an ACE = %d, want 7", got)
+	}
+
+	// VMS's block for the same volume, owner [200,201], W:RW, from G01's
+	// dump: total length 0x68.
+	q := NewVolumeProfile(Uic{Group: 0o200, Member: 0o201}, 0xC000, "SCR191")
+	q.Items[1].Value = []byte{0x02, 0x00}
+	label = q.Items[len(q.Items)-1]
+	q.Items = append(q.Items[:len(q.Items)-1], ProfileItem{Type: ProfileACL, Value: ace}, label)
+
+	b, err = q.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	want := "3a317b73000000006800000007000200"
+	if got := fmt.Sprintf("%x", b[:16]); got != want {
+		t.Errorf("header = %s, want %s (VMS's)", got, want)
+	}
+}
+
+
+// TestVolumeProfileSetACL: SetACL puts each ACE before the label's item,
+// replaces an earlier ACL, and an empty one takes the items away.
+func TestVolumeProfileSetACL(t *testing.T) {
+	p := NewVolumeProfile(Uic{Group: 1, Member: 4}, 0, "X")
+	a := []byte{0x0C, 0x01, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x81, 0x00, 0x80, 0x00}
+	b := []byte{0x0C, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x82, 0x00, 0x80, 0x00}
+
+	p.SetACL([][]byte{a, b})
+
+	n := len(p.Items)
+	if p.Items[n-1].Type != ProfileLabel || p.Items[n-2].Type != ProfileACL || p.Items[n-3].Type != ProfileACL {
+		t.Fatalf("items %v: want the two ACEs before the label", p.Items)
+	}
+
+	if !bytes.Equal(p.ACL(), append(append([]byte(nil), a...), b...)) {
+		t.Errorf("ACL = % x", p.ACL())
+	}
+
+	p.SetACL([][]byte{b})
+
+	if !bytes.Equal(p.ACL(), b) || len(p.Items) != 7 {
+		t.Errorf("after replacing: ACL % x, %d items", p.ACL(), len(p.Items))
+	}
+
+	p.SetACL(nil)
+
+	if len(p.ACL()) != 0 || len(p.Items) != 6 {
+		t.Errorf("after emptying: ACL % x, %d items", p.ACL(), len(p.Items))
 	}
 }
