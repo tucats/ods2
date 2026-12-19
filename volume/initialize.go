@@ -3,7 +3,6 @@ package volume
 import (
 	"encoding/binary"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/tucats/ods2/diskimage"
@@ -681,34 +680,32 @@ func (w *initWriter) homeBlock() ondisk.HomeBlock {
 // WRITE_HOMEBLOCK loop).
 func (w *initWriter) writeHomeBlocks() error {
 	h := w.homeBlock()
-	h.HomeVBN = 2
+	c := w.p.cluster
 
-	put := func(lbn uint32) error {
-		h.HomeLBN = lbn
+	// INDEXF.SYS's first three clusters: the boot block's, then the two
+	// home blocks'. homeCopies finds the copies in them as UpdateHome
+	// does on a mounted volume.
+	var extents []ExtentLocation
+	for _, e := range []int{allocBoot, allocHome1, allocHome2} {
+		extents = append(extents, ExtentLocation{Extent: ondisk.Extent{Count: c, StartLBN: w.a.lbn[e]}})
+	}
+
+	copies, err := homeCopies(extents, c)
+	if err != nil {
+		return err
+	}
+
+	for _, hc := range copies {
+		h.HomeLBN = hc.lbn
+		h.HomeVBN = hc.vbn
 
 		b, err := ondisk.EncodeHomeBlock(h)
 		if err != nil {
 			return err
 		}
 
-		h.HomeVBN++
-
-		return w.write(lbn, b)
-	}
-
-	c := w.p.cluster
-
-	for i := uint32(1); i < c; i++ {
-		if err := put(w.a.lbn[allocBoot] + i); err != nil {
+		if err := w.write(hc.lbn, b); err != nil {
 			return err
-		}
-	}
-
-	for _, e := range []int{allocHome1, allocHome2} {
-		for i := range c {
-			if err := put(w.a.lbn[e] + i); err != nil {
-				return err
-			}
 		}
 	}
 
@@ -904,67 +901,10 @@ func (w *initWriter) writeMFD() error {
 // writeSecurity writes SECURITY.SYS's first block: the volume's security
 // profile, which VMS reads when it mounts the volume.
 func (w *initWriter) writeSecurity() error {
-	b := make([]byte, ondisk.BlockSize)
-	copy(b, securityProfile(w.p.owner, w.p.volumeProt, w.p.label))
+	b, err := ondisk.NewVolumeProfile(w.p.owner, w.p.volumeProt, w.p.label).Encode()
+	if err != nil {
+		return err
+	}
 
 	return w.write(w.a.lbn[allocSecurity], b)
-}
-
-// securityProfile builds the volume security profile INIT writes to
-// SECURITY.SYS: an object rights block (ORB) in VMS's packed
-// type-length-value form (made by the kernel routine EXE$ORB_TO_TLV, which
-// isn't in the source archive). Its layout was read from three
-// VMS-initialized volumes, which differ only in their labels and in the
-// first longword -- the XOR of every whole longword after it:
-//
-//	0:  longword  XOR check of bytes 4 to the last whole longword
-//	4:  longword  0
-//	8:  longword  total length
-//	12: 12 bytes  06 00 02 00, then zeros
-//	24: items, each a word type, a word length (including these four
-//	    bytes), and the value:
-//	    0x0C  the owner UIC
-//	    0x02  02 08
-//	    0x08  8 zero bytes
-//	    0x09  system, owner, group, and world protection longwords
-//	    0x17  4 zero bytes
-//	    0x14  the volume label
-//
-// The protection longwords are the four fields of the volume protection
-// with the unused bits set, exactly as INIT's ALLOC_SECURITY sets them.
-func securityProfile(owner ondisk.Uic, protection uint16, label string) []byte {
-	b := make([]byte, 24, 128)
-	binary.LittleEndian.PutUint16(b[12:], 6)
-	binary.LittleEndian.PutUint16(b[14:], 2)
-
-	item := func(typ uint16, value []byte) {
-		b = binary.LittleEndian.AppendUint16(b, typ)
-		b = binary.LittleEndian.AppendUint16(b, uint16(4+len(value)))
-		b = append(b, value...)
-	}
-
-	item(0x0C, ondisk.EncodeUic(owner))
-	item(0x02, []byte{0x02, 0x08})
-	item(0x08, make([]byte, 8))
-
-	prot := make([]byte, 16)
-	binary.LittleEndian.PutUint32(prot[0:], uint32(protection)&0xF|0xFFFFFFE0)
-	binary.LittleEndian.PutUint32(prot[4:], uint32(protection>>4)&0xF|0xFFFFFFE0)
-	binary.LittleEndian.PutUint32(prot[8:], uint32(protection>>8)&0xF|0xFFFFFFF0)
-	binary.LittleEndian.PutUint32(prot[12:], uint32(protection>>12)&0xF|0xFFFFFFF0)
-	item(0x09, prot)
-
-	item(0x17, make([]byte, 4))
-	item(0x14, []byte(strings.TrimRight(label, " ")))
-
-	binary.LittleEndian.PutUint32(b[8:], uint32(len(b)))
-
-	var check uint32
-	for off := 4; off+4 <= len(b); off += 4 {
-		check ^= binary.LittleEndian.Uint32(b[off:])
-	}
-
-	binary.LittleEndian.PutUint32(b[0:], check)
-
-	return b
 }

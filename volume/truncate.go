@@ -74,7 +74,15 @@ func Truncate(f *File, bm *Bitmap, blocks uint32) error {
 
 	var given uint32
 
+	erase := f.Device.erases(f.Header)
+
 	for _, e := range freed {
+		if erase {
+			if err := eraseExtent(f.Device, container, e); err != nil {
+				return fmt.Errorf("volume: truncating file %v: erasing its blocks: %w", f.Header.Fid, err)
+			}
+		}
+
 		if err := bm.MarkFree(e); err != nil {
 			return fmt.Errorf("volume: truncating file %v: freeing its blocks: %w", f.Header.Fid, err)
 		}

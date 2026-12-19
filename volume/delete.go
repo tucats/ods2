@@ -93,6 +93,8 @@ func freeFileStorage(dev *Device, primary ondisk.FileHeader, bm *Bitmap, ib *Ind
 
 	defer func() { dev.credit(primary.Owner, given) }()
 
+	erase := dev.erases(primary)
+
 	for _, segment := range chain {
 		extents, err := segment.RetrievalPointers()
 		if err != nil {
@@ -100,6 +102,12 @@ func freeFileStorage(dev *Device, primary ondisk.FileHeader, bm *Bitmap, ib *Ind
 		}
 
 		for _, e := range extents {
+			if erase {
+				if err := eraseExtent(dev, container, e); err != nil {
+					return fmt.Errorf("volume: freeing file %v: erasing its blocks: %w", primary.Fid, err)
+				}
+			}
+
 			if err := bm.MarkFree(e); err != nil {
 				return fmt.Errorf("volume: freeing file %v: freeing extent of segment %v: %w", primary.Fid, segment.Fid, err)
 			}

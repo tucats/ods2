@@ -18,6 +18,19 @@ import (
 // without them.
 const HomeBlockFormatID = "DECFILE11B"
 
+// Volume characteristic bits, found in HomeBlock.VolumeCharacteristics:
+// what INITIALIZE's and SET VOLUME's qualifiers of the same names set.
+// Their places are those the Files-11 structure is commonly described
+// with; govax's probe of SET VOLUME (testdata/vol194 in govax) sets each
+// on VMS and reads the home block back.
+const (
+	VchReadCheck   uint16 = 0x01 // read every block back after writing it (/DATA_CHECK=READ)
+	VchWriteCheck  uint16 = 0x02 // check every write (/DATA_CHECK=WRITE)
+	VchErase       uint16 = 0x04 // erase a file's blocks when they're freed (/ERASE_ON_DELETE)
+	VchNoHighWater uint16 = 0x08 // don't keep files' high-water marks (/NOHIGHWATER_MARKING)
+	VchClassProt   uint16 = 0x10 // the volume's security classes are checked
+)
+
 // HomeBlock is the volume home block: a single 512-byte block, present on
 // every ODS-2 volume, that describes the volume as a whole — its name,
 // owner, size limits, and, critically, where to find the volume's index
@@ -73,7 +86,7 @@ type HomeBlock struct {
 	DeviceType            uint16
 	RelativeVolumeNumber  uint16 // this disk's position within a multi-disk volume set (1-based; 0 or 1 for a single-disk volume)
 	VolumeSetCount        uint16 // total number of disks in the volume set
-	VolumeCharacteristics uint16
+	VolumeCharacteristics uint16 // the Vch* bits
 	VolumeOwner           Uic
 
 	Protection     uint16
@@ -289,8 +302,25 @@ func DecodeHomeBlock(b []byte) (HomeBlock, error) {
 // every other field is a fixed-width numeric value with no validity
 // constraint this package enforces.
 func EncodeHomeBlock(h HomeBlock) ([]byte, error) {
-	b := make([]byte, BlockSize)
+	return encodeHomeBlockInto(make([]byte, BlockSize), h)
+}
 
+// EncodeHomeBlockOver is EncodeHomeBlock written over base, a home block
+// as it was read from the volume: the bytes of base that HomeBlock has no
+// field for (its reserved areas and the fields this package doesn't
+// decode) are kept, so rewriting a block VMS wrote changes only what h
+// changed. base must be a whole block; it isn't modified.
+func EncodeHomeBlockOver(base []byte, h HomeBlock) ([]byte, error) {
+	if len(base) != BlockSize {
+		return nil, fmt.Errorf("ondisk: EncodeHomeBlockOver: base must be %d bytes, got %d", BlockSize, len(base))
+	}
+
+	return encodeHomeBlockInto(append([]byte(nil), base...), h)
+}
+
+// encodeHomeBlockInto writes h's fields and both checksums into b, a
+// whole block, leaving its other bytes as they are.
+func encodeHomeBlockInto(b []byte, h HomeBlock) ([]byte, error) {
 	binary.LittleEndian.PutUint32(b[homeOffHomeLBN:], h.HomeLBN)
 	binary.LittleEndian.PutUint32(b[homeOffAlHomeLBN:], h.AlternateHomeLBN)
 	binary.LittleEndian.PutUint32(b[homeOffAltIdxLBN:], h.AlternateIndexLBN)
