@@ -774,8 +774,19 @@ func (w *initWriter) writeHeaders() error {
 		switch f.fid.Number() {
 		case ondisk.IndexFileFid.Number():
 			extents = a.indexFileExtents()
+			// The end of file follows the reserved files' headers when the
+			// index file has the default 16 initial headers (VMS 7.1's
+			// RD51, govax's testdata/err113: block 17 of 22), and is the
+			// allocation's end when more were asked for (VMS 7.1's RX33
+			// with /HEADERS=60, govax's testdata/inc202: INDEXF.SYS
+			// 70/70). The rule that fits both is unconfirmed.
 			ra.HighestBlock = c*4 + a.count[allocIndex]
 			ra.EndOfFileBlock = c*4 + a.indexBitmapBlocks + ondisk.ReservedFileCount + 1
+
+			if p.headers > defaultHeaders {
+				ra.EndOfFileBlock = ra.HighestBlock + 1
+			}
+
 			h.HighWaterMark = ra.HighestBlock + 1
 
 		case ondisk.BitmapFileFid.Number():

@@ -881,3 +881,30 @@ func TestIndexFileGrowthOnAFullVolume(t *testing.T) {
 		t.Errorf("%d clusters still free, want none", free)
 	}
 }
+
+// TestIndexFileEndWithMoreHeaders: an index file given more than the
+// default 16 initial headers ends at its allocation's end, as VMS 7.1's
+// did on an RX33 initialized with a cluster of 2, 300 files at most, and
+// /HEADERS=60 (govax's testdata/inc202: INDEXF.SYS 70/70).
+func TestIndexFileEndWithMoreHeaders(t *testing.T) {
+	c, err := diskimage.Create(filepath.Join(t.TempDir(), "rx33.dsk"), 2400)
+	if err != nil {
+		t.Fatalf("diskimage.Create: %v", err)
+	}
+
+	defer func() { _ = c.Close() }()
+
+	if err := Initialize(c, InitializeOptions{Label: "INC202", ClusterSize: 2, MaxFiles: 300, Headers: 60}); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	vol, err := Mount(c)
+	if err != nil {
+		t.Fatalf("Mount: %v", err)
+	}
+
+	ra := vol.Devices[0].IndexFile.Header.RecordAttributes
+	if ra.HighestBlock != 70 || ra.EndOfFileBlock != 71 {
+		t.Errorf("INDEXF.SYS: highest block %d, end of file block %d; want 70 and 71", ra.HighestBlock, ra.EndOfFileBlock)
+	}
+}
