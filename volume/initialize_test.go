@@ -199,6 +199,10 @@ func TestInitializeAppliesDefaults(t *testing.T) {
 		t.Errorf("ClusterSize = %d, want 1", home.ClusterSize)
 	}
 
+	if home.VolumeCharacteristics != 0 || home.WindowSize != defaultWindowSize {
+		t.Errorf("VolumeCharacteristics %#x, WindowSize %d; want 0 and %d", home.VolumeCharacteristics, home.WindowSize, defaultWindowSize)
+	}
+
 	// INIT's default: blocks / ((cluster+1) * 2).
 	if home.MaxFiles != 300/4 {
 		t.Errorf("MaxFiles = %d, want %d", home.MaxFiles, 300/4)
@@ -226,6 +230,9 @@ func TestInitializeHonorsOptions(t *testing.T) {
 		FileProtection: 0xFF00,
 		ClusterSize:    2,
 		MaxFiles:       64,
+
+		VolumeCharacteristics: ondisk.VchErase | ondisk.VchNoHighWater,
+		WindowSize:            20,
 	}
 
 	if err := Initialize(c, opts); err != nil {
@@ -257,6 +264,14 @@ func TestInitializeHonorsOptions(t *testing.T) {
 
 	if home.MaxFiles != opts.MaxFiles {
 		t.Errorf("MaxFiles = %d, want %d", home.MaxFiles, opts.MaxFiles)
+	}
+
+	if home.VolumeCharacteristics != opts.VolumeCharacteristics {
+		t.Errorf("VolumeCharacteristics = %#x, want %#x", home.VolumeCharacteristics, opts.VolumeCharacteristics)
+	}
+
+	if home.WindowSize != opts.WindowSize {
+		t.Errorf("WindowSize = %d, want %d", home.WindowSize, opts.WindowSize)
 	}
 }
 

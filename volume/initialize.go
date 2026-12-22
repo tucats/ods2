@@ -222,6 +222,16 @@ type InitializeOptions struct {
 
 	// SerialNumber is the pack serial number. Defaults to 0.
 	SerialNumber uint32
+
+	// VolumeCharacteristics are the home block's ondisk.Vch* bits:
+	// INITIALIZE's /DATA_CHECK (VchReadCheck, VchWriteCheck), /ERASE
+	// (VchErase), and /NOHIGHWATER (VchNoHighWater). Defaults to 0, VMS's
+	// INITIALIZE with none of them: high-water marking on.
+	VolumeCharacteristics uint16
+
+	// WindowSize is the number of retrieval pointers a file's window
+	// holds (INITIALIZE/WINDOWS, 7 to 80). Defaults to 7.
+	WindowSize uint8
 }
 
 // initParams are InitializeOptions with every default applied.
@@ -231,6 +241,8 @@ type initParams struct {
 	volumeProt       uint16
 	fileProt         uint16
 	serial           uint32
+	volChar          uint16
+	window           uint8
 
 	maxBlock    uint32 // the device's size (DIB$L_MAXBLOCK)
 	cluster     uint32
@@ -255,6 +267,8 @@ func resolveInitParams(containerBlocks uint32, opts InitializeOptions) (initPara
 		volumeProt:  opts.VolumeProtection,
 		fileProt:    opts.FileProtection,
 		serial:      opts.SerialNumber,
+		volChar:     opts.VolumeCharacteristics,
+		window:      opts.WindowSize,
 		maxBlock:    opts.Blocks,
 		cluster:     uint32(opts.ClusterSize),
 		maxFiles:    opts.MaxFiles,
@@ -274,6 +288,10 @@ func resolveInitParams(containerBlocks uint32, opts InitializeOptions) (initPara
 
 	if p.fileProt == 0 {
 		p.fileProt = defaultFileProtection
+	}
+
+	if p.window == 0 {
+		p.window = defaultWindowSize
 	}
 
 	if p.maxBlock == 0 {
@@ -664,7 +682,8 @@ func (w *initWriter) homeBlock() ondisk.HomeBlock {
 		FileProtection:          p.fileProt,
 		RecordProtection:        defaultRecordProtection,
 		CreationDate:            w.now,
-		WindowSize:              defaultWindowSize,
+		WindowSize:              p.window,
+		VolumeCharacteristics:   p.volChar,
 		DirectoryPreAccessLimit: defaultAccessedDirs,
 		DefaultExtendSize:       p.extension,
 		SerialNumber:            p.serial,
