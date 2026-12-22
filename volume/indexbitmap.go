@@ -183,6 +183,33 @@ func (ib *IndexBitmap) FindFreeSlot() (uint32, error) {
 		ib.totalSlots, ib.reservedSlots, ErrIndexFileFull)
 }
 
+// claimSlot is FindFreeSlot for the one slot of fileNumber, which a
+// caller has chosen (NewFileHeader.Fid): its number, if its bit is
+// clear, else ErrHeaderInUse; a file number past the volume's maximum
+// files wraps ErrIndexFileFull.
+func (ib *IndexBitmap) claimSlot(fileNumber uint32) (uint32, error) {
+	slot, err := ib.slotRange(fileNumber)
+	if err != nil {
+		return 0, fmt.Errorf("volume: claiming header slot %d: %w: %w", fileNumber, err, ErrIndexFileFull)
+	}
+
+	if ondisk.BitmapTest(ib.bits, slot) {
+		return 0, fmt.Errorf("volume: claiming header slot %d: %w", fileNumber, ErrHeaderInUse)
+	}
+
+	return fileNumber, nil
+}
+
+// InUse reports whether fileNumber's header slot is marked in use.
+func (ib *IndexBitmap) InUse(fileNumber uint32) (bool, error) {
+	slot, err := ib.slotRange(fileNumber)
+	if err != nil {
+		return false, fmt.Errorf("volume: InUse: %w", err)
+	}
+
+	return ondisk.BitmapTest(ib.bits, slot), nil
+}
+
 // slotRange validates fileNumber (1-based) and returns its 0-based bit
 // index within bits.
 func (ib *IndexBitmap) slotRange(fileNumber uint32) (uint32, error) {

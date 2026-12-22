@@ -1,6 +1,7 @@
 package volume
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -70,7 +71,20 @@ type NewFileHeader struct {
 	// Requester is the tag passed to the volume's quota keeper with the
 	// new header's charge (quotacharge.go), and the new File's Requester.
 	Requester any
+
+	// Fid, when its file number isn't 0, is the file ID the new header
+	// is given, its slot and its sequence number, in place of the free
+	// slot the allocator would choose: how an image restore puts each
+	// file back under the ID it was saved with, so that the directories
+	// restored with it still name it. The slot must be free in the index
+	// bitmap (ErrHeaderInUse otherwise) and within the volume's maximum
+	// files; the index file is grown to hold it, as for any new header.
+	Fid ondisk.Fid
 }
+
+// ErrHeaderInUse is CreateHeader's refusal of a NewFileHeader.Fid whose
+// slot the index bitmap marks in use.
+var ErrHeaderInUse = errors.New("the header slot is in use")
 
 // CreateHeader allocates a free header slot from ib (see
 // IndexBitmap.FindFreeSlot) and writes a brand-new, empty (zero blocks
@@ -125,6 +139,10 @@ func CreateHeader(dev *Device, ib *IndexBitmap, opts NewFileHeader) (_ *File, er
 	}()
 
 	fileNumber, err := ib.FindFreeSlot()
+	if opts.Fid.Number() != 0 {
+		fileNumber, err = ib.claimSlot(opts.Fid.Number())
+	}
+
 	if err != nil {
 		return nil, fmt.Errorf("volume: creating file header: %w", err)
 	}
@@ -134,6 +152,10 @@ func CreateHeader(dev *Device, ib *IndexBitmap, opts NewFileHeader) (_ *File, er
 	}
 
 	fid, err := nextFileFid(dev, fileNumber)
+	if opts.Fid.Number() != 0 {
+		fid, err = ondisk.Fid{Num: uint16(fileNumber), Nmx: uint8(fileNumber >> 16), Seq: opts.Fid.Seq}, nil
+	}
+
 	if err != nil {
 		return nil, fmt.Errorf("volume: creating file header: %w", err)
 	}
@@ -208,6 +230,21 @@ func CreateHeader(dev *Device, ib *IndexBitmap, opts NewFileHeader) (_ *File, er
 	}
 
 	return &File{Device: dev, Header: decoded, Requester: opts.Requester}, nil
+}
+
+// GrowIndexFileFor grows INDEXF.SYS, if it must, to hold the header slot
+// of file number fileNumber, as a new header there would grow it
+// (ensureHeaderSlot), and reports whether it grew: VMS's image restore
+// grows the index file before it restores a file, for the highest file
+// number the save set holds, and says so (BACKUP's EXTINDEXF).
+func GrowIndexFileFor(dev *Device, fileNumber uint32) (bool, error) {
+	before := mappedBlocks(dev.IndexFile)
+
+	if err := ensureHeaderSlot(dev, fileNumber); err != nil {
+		return false, fmt.Errorf("volume: growing the index file for file %d: %w", fileNumber, err)
+	}
+
+	return mappedBlocks(dev.IndexFile) > before, nil
 }
 
 // nextFileFid builds the Fid a newly-allocated header slot (file number
