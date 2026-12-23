@@ -5,10 +5,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/tucats/ods2/ondisk"
-	"github.com/tucats/ods2/vmstime"
 )
 
 // This file implements renaming a file: giving an existing file a new
@@ -308,7 +306,7 @@ func purgeForRename(dir *Directory, name string, version, limit uint16, bm *Bitm
 // version limit becomes limit, the new name's (see enterRenamed); a
 // directory's is its own default for the files in it, so it stays.
 func renameHeader(f *File, dir *Directory, r Renamed, limit uint16) error {
-	now := vmstime.FromTime(time.Now())
+	now := f.Device.Now()
 	filename, extension := ondisk.IdentName(r.Name, r.Version)
 
 	return UpdateHeader(f, func(h *ondisk.FileHeader, id *ondisk.Ident) {

@@ -3,7 +3,6 @@ package volume
 import (
 	"encoding/binary"
 	"fmt"
-	"time"
 
 	"github.com/tucats/ods2/diskimage"
 	"github.com/tucats/ods2/ondisk"
@@ -57,7 +56,7 @@ func Initialize(c diskimage.WritableContainer, opts InitializeOptions) error {
 		return fmt.Errorf("volume: Initialize: %w", err)
 	}
 
-	w := initWriter{c: c, p: p, a: a, now: vmstime.FromTime(time.Now())}
+	w := initWriter{c: c, p: p, a: a, now: opts.Clock.now()}
 
 	for _, step := range []func() error{
 		w.zeroFixedStructures,
@@ -232,6 +231,10 @@ type InitializeOptions struct {
 	// WindowSize is the number of retrieval pointers a file's window
 	// holds (INITIALIZE/WINDOWS, 7 to 80). Defaults to 7.
 	WindowSize uint8
+
+	// Clock is the time the volume's creation date and its reserved
+	// files' dates are taken from (clock.go). Defaults to the host's.
+	Clock Clock
 }
 
 // initParams are InitializeOptions with every default applied.

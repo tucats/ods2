@@ -3,11 +3,9 @@ package volume
 import (
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/tucats/ods2/diskimage"
 	"github.com/tucats/ods2/ondisk"
-	"github.com/tucats/ods2/vmstime"
 )
 
 // NewFileHeader bundles what CreateHeader needs to build a brand-new file
@@ -180,7 +178,7 @@ func CreateHeader(dev *Device, ib *IndexBitmap, opts NewFileHeader) (_ *File, er
 		revision = 0
 	}
 
-	now := vmstime.FromTime(time.Now())
+	now := dev.Now()
 	h := ondisk.FileHeader{
 		StructureLevel:      ondisk.FileHeaderStructureLevel,
 		Fid:                 fid,

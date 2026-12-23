@@ -55,6 +55,11 @@ type Device struct {
 	// device is charged to its file's owner through it.
 	Quotas QuotaKeeper
 
+	// Clock is the time this device dates the headers it writes by
+	// (clock.go); nil means the host's time. Volume.SetClock sets it for
+	// every member of a volume set at once.
+	Clock Clock
+
 	// Operations count is an atomic counter for tracking block I/O operations.
 	operations atomic.Int64
 }
