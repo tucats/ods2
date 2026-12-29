@@ -210,6 +210,9 @@ func (d *Directory) NextVersion(name string) (uint16, error) {
 // (relocate). Blocks are not kept full, so most inserts write one block
 // and nothing else: a directory of n entries is built with about n
 // writes, where repacking every entry on every insert took about n²/30.
+// The directory's last block is split at three quarters, so files made
+// in the order of their names leave each block a quarter empty
+// (directoryLastBlockFill).
 func (d *Directory) Insert(name string, version uint16, fid ondisk.Fid, bm *Bitmap, ib *IndexBitmap) error {
 	return d.insert(name, version, fid, d.Header.RecordAttributes.VersionLimit, bm, ib)
 }
@@ -279,11 +282,21 @@ func (d *Directory) insert(name string, version uint16, fid ondisk.Fid, newNameL
 	if _, err := ondisk.EncodeDirectoryBlock(target); err == nil {
 		blocks[k] = target
 	} else {
-		at := sort.Search(len(target), func(i int) bool { return !directoryEntryLess(target[i], entry) })
+		// The directory's last block is split at three quarters, and any
+		// other in half.
+		mark := directoryHalfBlock
+		if k == len(blocks)-1 {
+			mark = directoryLastBlockFill
+		}
 
-		pieces, err := splitDirectoryBlock(target, at)
-		if err != nil {
-			return fmt.Errorf("volume: inserting %s;%d: %w", name, version, err)
+		pieces := splitDirectoryBlockAt(blocks[k], entry, mark)
+		if pieces == nil {
+			at := sort.Search(len(target), func(i int) bool { return !directoryEntryLess(target[i], entry) })
+
+			pieces, err = splitDirectoryBlock(target, at)
+			if err != nil {
+				return fmt.Errorf("volume: inserting %s;%d: %w", name, version, err)
+			}
 		}
 
 		blocks = append(blocks[:k], append(pieces, blocks[k+1:]...)...)
@@ -330,14 +343,116 @@ func directoryEntryLess(a, b ondisk.DirEntry) bool {
 	return a.Version > b.Version
 }
 
+// directoryLastBlockFill and directoryHalfBlock are the marks at which a
+// directory block is split when an entry that belongs in it doesn't fit
+// (splitDirectoryBlockAt): three quarters of the block for the
+// directory's last block, and half for any other.
+//
+// The rule is read from VMS 7.1's directories (govax's testdata/fil211b
+// and testdata/fil211c: entries of 18 to 94 bytes made in the order of
+// their names and in the opposite order, and a name given versions until
+// its block was full). Files made in the order of their names fill the
+// last block, and the entry that doesn't fit splits it at three quarters:
+// each block is left a quarter empty, for the names that come between
+// its own later, and the new block starts with the rest. A block that
+// isn't the last has blocks on either side, and is split in half.
+//
+// VMS's blocks put the last block's mark above 380 bytes and at 384 or
+// below. For the other blocks they show only that entries of one size
+// are divided evenly; that the mark is half the block's bytes, as the
+// last block's is three quarters, is a choice.
+const (
+	directoryLastBlockFill = ondisk.BlockSize * 3 / 4
+	directoryHalfBlock     = ondisk.BlockSize / 2
+)
+
+// splitDirectoryBlockAt divides a directory block, whose entries are
+// block, sorted, for entry, which belongs in it and doesn't fit. mark is
+// directoryLastBlockFill or directoryHalfBlock.
+//
+// A name's versions are one record in the block. The split is beside the
+// last record that starts below mark, counted in bytes of records from
+// the block's start as it was before entry: after that record when entry
+// goes after it, and before it when entry goes before it or is a new
+// version of its name. The records from the split on move to a new
+// block, and entry goes in the piece where it sorts. So an entry added
+// at the block's end leaves the block filled just past the mark, and one
+// added at its start leaves it, with the entry, filled the same.
+//
+// It returns nil when that would leave a piece empty or one that doesn't
+// fit in a block (one name with versions enough to pass the mark), and
+// the block is then split by splitDirectoryBlock.
+//
+// Not confirmed: a new name that sorts just before the record at the
+// mark begins the second piece here. VMS's blocks show a name before
+// every other, a name after every other, and a new version of the first
+// record and of the one at the mark.
+func splitDirectoryBlockAt(block []ondisk.DirEntry, entry ondisk.DirEntry, mark int) [][]ondisk.DirEntry {
+	// at is the index of the first entry of the record at the mark, and
+	// next the index of the first entry of the record after it.
+	at, next, offset := -1, len(block), 0
+
+	for i := 0; i < len(block); {
+		j := i + 1
+		for j < len(block) && block[j].Name == block[i].Name {
+			j++
+		}
+
+		if offset >= mark {
+			next = i
+
+			break
+		}
+
+		at = i
+		offset += ondisk.DirectoryRecordsSize(block[i:j])
+		i = j
+	}
+
+	if at < 0 {
+		return nil
+	}
+
+	// entry goes after the record at the mark when its name sorts after
+	// that record's.
+	cut := at
+	if entry.Name > block[at].Name {
+		cut = next
+	}
+
+	first := append([]ondisk.DirEntry{}, block[:cut]...)
+	second := append([]ondisk.DirEntry{}, block[cut:]...)
+
+	// entry is the first piece's when it is a version of that piece's
+	// last name or sorts before it.
+	if cut > 0 && entry.Name <= block[cut-1].Name {
+		first = append(first, entry)
+	} else {
+		second = append(second, entry)
+	}
+
+	for _, piece := range [][]ondisk.DirEntry{first, second} {
+		if len(piece) == 0 {
+			return nil
+		}
+
+		sort.SliceStable(piece, func(i, j int) bool { return directoryEntryLess(piece[i], piece[j]) })
+
+		if _, err := ondisk.EncodeDirectoryBlock(piece); err != nil {
+			return nil
+		}
+	}
+
+	return [][]ondisk.DirEntry{first, second}
+}
+
 // splitDirectoryBlock divides entries, sorted, which don't fit in one
 // block, into blocks that each do; at is where the entry just added sits.
-// An entry added at the end leaves the full block as it was and starts the
-// next, so that files made in order (as COPY and BACKUP make them) fill
-// each block; otherwise the block splits into two halves, as a full VMS
-// directory block does, so that the next inserts on either side find room.
-// When the halves don't fit, it takes as many full blocks as it needs
-// (packDirectoryEntries' rule).
+// It is the rule for a block that splitDirectoryBlockAt can't divide:
+// the block splits into two halves by its number of entries, and an
+// entry added at the end leaves the full block as it was and starts the
+// next. When the halves don't fit, it takes as many full blocks as it
+// needs (packDirectoryEntries' rule).
 func splitDirectoryBlock(entries []ondisk.DirEntry, at int) ([][]ondisk.DirEntry, error) {
 	mid := len(entries) / 2
 	if at == len(entries)-1 {

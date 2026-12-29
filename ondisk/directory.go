@@ -151,6 +151,26 @@ func DecodeDirectoryBlock(block []byte) ([]DirEntry, error) {
 // comment on the name record layout).
 const dirNameLenMax = 255
 
+// DirectoryRecordsSize is how many bytes of a directory block entries'
+// name records take, without the end-of-data marker after them: for each
+// distinct name a record header, the name made even, and a version entry
+// for each of its versions (this file's package-level comment has the
+// layout). EncodeDirectoryBlock writes exactly this many bytes of
+// records, so entries fit in a block when it is at most BlockSize-2.
+func DirectoryRecordsSize(entries []DirEntry) int {
+	versions := make(map[string]int, len(entries))
+	for _, e := range entries {
+		versions[e.Name]++
+	}
+
+	size := 0
+	for name, n := range versions {
+		size += dirRecHeaderSize + roundUpToEven(len(name)) + n*dirEntSize
+	}
+
+	return size
+}
+
 // EncodeDirectoryBlock encodes entries into one 512-byte directory data
 // block, the inverse of DecodeDirectoryBlock. Entries are grouped by Name
 // into one name record per distinct name — each holding every version of
